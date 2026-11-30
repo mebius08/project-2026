@@ -10,8 +10,9 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request
 
-from app.collectors.pandascore_match_collector import (
+from app.history.pandascore import (
     DEFAULT_URL_OPEN,
+    PANDASCORE_HISTORY_SOURCE,
     PANDASCORE_MISSING_TOKEN_MESSAGE,
     PANDASCORE_TOKEN_ENV,
     PandaScoreConfigurationError,
@@ -22,7 +23,6 @@ from app.collectors.pandascore_match_collector import (
     _http_error,
     _text_from_value,
 )
-from app.history.pandascore import PANDASCORE_HISTORY_SOURCE
 from app.history.roster_service import RosterCollectionResult
 from app.history.rosters import (
     PlayerIdentity,

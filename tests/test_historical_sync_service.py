@@ -36,7 +36,6 @@ def test_sync_inserts_valid_matches_and_counts_summary(tmp_path: Path) -> None:
     assert result.updated == 0
     assert result.skipped == 1
     assert repository.count_historical_matches() == 2
-    assert repository.list_bets() == []
 
 
 def test_repeated_sync_is_idempotent(tmp_path: Path) -> None:

@@ -1,10 +1,3 @@
-from app.collectors.pandascore_match_collector import (
-    PANDASCORE_MISSING_TOKEN_MESSAGE,
-    PandaScoreConfigurationError,
-    PandaScoreError,
-    PandaScoreRequestError,
-    PandaScoreResponseError,
-)
 from app.history.domain import HistoricalMatch, WinnerSide
 from app.history.competition_scope import (
     DEFAULT_HISTORICAL_COMPETITION_SCOPE,
@@ -43,7 +36,12 @@ from app.history.features import (
 from app.history.pandascore import (
     HistoricalCollectionResult,
     HistoricalMappingResult,
+    PANDASCORE_MISSING_TOKEN_MESSAGE,
+    PandaScoreConfigurationError,
+    PandaScoreError,
     PandaScoreHistoricalMatchCollector,
+    PandaScoreRequestError,
+    PandaScoreResponseError,
     fetch_pandascore_past_match_page,
     fetch_pandascore_past_match_rows,
     map_pandascore_historical_match,

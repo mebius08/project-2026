@@ -4,8 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
-from app.collectors.match_collector import normalize_team_name
-from app.history.domain import HistoricalMatch
+from app.history.domain import HistoricalMatch, normalize_team_name
 from app.history.pandascore import HistoricalCollectionResult
 from app.tournaments import CompetitiveStage
 

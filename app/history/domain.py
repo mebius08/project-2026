@@ -4,11 +4,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Literal
 
-from app.collectors.match_collector import normalize_team_name
 from app.tournaments import CompetitiveStage, TournamentRound
 
 
 WinnerSide = Literal["team_a", "team_b"]
+
+
+def normalize_team_name(value: str) -> str:
+    return " ".join(value.strip().lower().split())
 
 
 @dataclass(frozen=True)

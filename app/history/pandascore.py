@@ -6,25 +6,12 @@ from datetime import datetime, timezone
 import json
 import os
 import socket
+from typing import Protocol, cast
 from urllib.error import HTTPError, URLError
-from urllib.request import Request
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
-from app.collectors.match_collector import normalize_team_name
-from app.collectors.pandascore_match_collector import (
-    DEFAULT_URL_OPEN,
-    PANDASCORE_MISSING_TOKEN_MESSAGE,
-    PANDASCORE_TOKEN_ENV,
-    PandaScoreConfigurationError,
-    PandaScoreRequestError,
-    PandaScoreResponseError,
-    _UrlOpen,
-    _display_text,
-    _http_error,
-    _int_from_value,
-    _text_from_value,
-    _url_with_query,
-)
-from app.history.domain import HistoricalMatch, WinnerSide
+from app.history.domain import HistoricalMatch, WinnerSide, normalize_team_name
 from app.tournaments import (
     TournamentStage,
     identify_tournament,
@@ -33,11 +20,57 @@ from app.tournaments import (
 )
 
 
+PANDASCORE_TOKEN_ENV = "PANDASCORE_TOKEN"
+PANDASCORE_MISSING_TOKEN_MESSAGE = (
+    "PandaScore token is not configured.\n"
+    "Set PANDASCORE_TOKEN before using the pandascore provider."
+)
+
 PANDASCORE_DOTA_PAST_MATCHES_URL = (
     "https://api.pandascore.co/dota2/matches/past"
 )
 PANDASCORE_HISTORY_SOURCE = "pandascore"
 PANDASCORE_SORT = "begin_at"
+
+
+class PandaScoreError(RuntimeError):
+    pass
+
+
+class PandaScoreConfigurationError(PandaScoreError):
+    pass
+
+
+class PandaScoreRequestError(PandaScoreError):
+    pass
+
+
+class PandaScoreResponseError(PandaScoreError):
+    pass
+
+
+class _HTTPResponse(Protocol):
+    def read(self) -> bytes:
+        ...
+
+    def __enter__(self) -> "_HTTPResponse":
+        ...
+
+    def __exit__(
+        self,
+        exc_type: object,
+        exc: object,
+        traceback: object,
+    ) -> object:
+        ...
+
+
+class _UrlOpen(Protocol):
+    def __call__(self, request: Request, timeout: float) -> _HTTPResponse:
+        ...
+
+
+DEFAULT_URL_OPEN = cast(_UrlOpen, urlopen)
 
 
 @dataclass(frozen=True)
@@ -543,3 +576,48 @@ def _format_provider_datetime(value: datetime) -> str:
         value = value.replace(tzinfo=timezone.utc)
     utc_value = value.astimezone(timezone.utc)
     return utc_value.isoformat().replace("+00:00", "Z")
+
+
+def _http_error(exc: HTTPError) -> PandaScoreRequestError:
+    if exc.code == 401:
+        return PandaScoreRequestError(
+            "PandaScore request failed: HTTP 401 unauthorized. "
+            "Check PANDASCORE_TOKEN."
+        )
+    if exc.code == 403:
+        return PandaScoreRequestError(
+            "PandaScore request failed: HTTP 403 forbidden. "
+            "Check PandaScore API permissions."
+        )
+    return PandaScoreRequestError(f"PandaScore request failed: HTTP {exc.code}.")
+
+
+def _url_with_query(endpoint: str, query: Mapping[str, str]) -> str:
+    separator = "&" if "?" in endpoint else "?"
+    return f"{endpoint}{separator}{urlencode(query)}"
+
+
+def _text_from_value(value: object) -> str | None:
+    if value is None:
+        return None
+
+    text = str(value).strip()
+    if not text:
+        return None
+    return text
+
+
+def _display_text(value: str | None) -> str:
+    if value is None:
+        return ""
+    return " ".join(value.strip().split())
+
+
+def _int_from_value(value: object) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+
+    try:
+        return int(str(value))
+    except ValueError:
+        return None

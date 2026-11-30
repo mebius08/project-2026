@@ -1,6 +1,5 @@
 import re
 
-from app.domain import Match
 from app.tournaments.domain import (
     CompetitiveStage,
     TournamentIdentity,
@@ -118,22 +117,6 @@ def parse_ewc_2026_stage(value: str | None) -> TournamentStage:
         )
 
     return unknown_tournament_stage(raw_label)
-
-
-def belongs_to_ewc_2026(match: Match) -> bool:
-    return is_ewc_2026_dota_tournament(match.tournament_name)
-
-
-def is_active_ewc_2026_match(match: Match) -> bool:
-    return belongs_to_ewc_2026(match) and match.status in ("upcoming", "live")
-
-
-def stage_for_ewc_2026_match(match: Match) -> TournamentStage:
-    for label in (match.tournament_name, match.format):
-        stage = parse_ewc_2026_stage(label)
-        if stage.competitive_stage is not CompetitiveStage.UNKNOWN:
-            return stage
-    return unknown_tournament_stage(match.tournament_name)
 
 
 def _contains_phrase(normalized: str, phrase: str) -> bool:

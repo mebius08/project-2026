@@ -24,6 +24,22 @@ def test_historical_table_created(tmp_path: Path) -> None:
     assert row is not None
 
 
+def test_historical_schema_leaves_existing_simulator_data_intact(tmp_path: Path) -> None:
+    db_path = tmp_path / "test.db"
+    with closing(get_connection(db_path)) as connection, connection:
+        connection.execute("CREATE TABLE bets (id TEXT PRIMARY KEY)")
+        connection.execute("INSERT INTO bets VALUES (?)", ("existing",))
+
+    SQLiteRepository(db_path)
+
+    with closing(get_connection(db_path)) as connection:
+        existing_bets = [row[0] for row in connection.execute("SELECT id FROM bets")]
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert existing_bets == ["existing"]
+    assert "historical_matches" in tables
+    assert {"sessions", "matches", "odds_snapshots", "bet_candidates", "streamer_utterances"}.isdisjoint(tables)
+
+
 def test_insert_and_read_historical_match(tmp_path: Path) -> None:
     repository = SQLiteRepository(tmp_path / "test.db")
     match = make_historical_match(

@@ -1,19 +1,13 @@
-from datetime import datetime, timezone
-
 import pytest
 
-from app.collectors.match_collector import normalize_team_name
-from app.domain import Match
+from app.history.domain import normalize_team_name
 from app.tournaments import (
     EWC_2026_DOTA,
     CompetitiveStage,
     TournamentRound,
-    belongs_to_ewc_2026,
     identify_tournament,
-    is_active_ewc_2026_match,
     is_ewc_2026_dota_tournament,
     parse_ewc_2026_stage,
-    stage_for_ewc_2026_match,
 )
 
 
@@ -101,47 +95,21 @@ def test_parse_unknown_ewc_stage_is_safe() -> None:
     )
 
 
-def test_ewc_membership_and_active_scope_are_distinct() -> None:
-    upcoming = _match(status="upcoming")
-    live = _match(match_id="live", status="live")
-    completed = _match(match_id="completed", status="finished")
-    unknown_stage = _match(match_id="unknown", tournament_name="EWC 2026")
-
-    assert belongs_to_ewc_2026(upcoming) is True
-    assert is_active_ewc_2026_match(upcoming) is True
-    assert is_active_ewc_2026_match(live) is True
-    assert belongs_to_ewc_2026(completed) is True
-    assert is_active_ewc_2026_match(completed) is False
-    assert belongs_to_ewc_2026(unknown_stage) is True
-    assert (
-        stage_for_ewc_2026_match(unknown_stage).competitive_stage
-        is CompetitiveStage.UNKNOWN
-    )
-
-
-def test_non_ewc_match_is_out_of_scope() -> None:
-    assert belongs_to_ewc_2026(_match(tournament_name="DreamLeague")) is False
-
-
 def test_team_organization_tags_are_not_roster_aliases() -> None:
     assert normalize_team_name("Tundra Esports") != normalize_team_name("1W")
     assert normalize_team_name("HEROIC") != normalize_team_name("LGD Gaming")
 
 
-def _match(
-    *,
-    match_id: str = "match-1",
-    tournament_name: str = "Esports World Cup 2026 / Playoffs - Quarterfinal #1",
-    status: str = "upcoming",
-) -> Match:
-    return Match(
-        id=match_id,
-        session_id="session-1",
-        tournament_name=tournament_name,
-        team_a="Team Spirit",
-        team_b="PARIVISION",
-        format="bo3",
-        status=status,  # type: ignore[arg-type]
-        start_time=datetime(2026, 7, 6, 12, 0, tzinfo=timezone.utc),
-        external_id=match_id,
-    )
+@pytest.mark.parametrize(
+    ("raw_name", "expected"),
+    [
+        (" TEAM SPIRIT ", "team spirit"),
+        ("Team   Spirit", "team spirit"),
+        ("Team\tSpirit", "team spirit"),
+        ("Team\nSpirit", "team spirit"),
+        ("", ""),
+        ("   \t\n  ", ""),
+    ],
+)
+def test_normalize_team_name(raw_name: str, expected: str) -> None:
+    assert normalize_team_name(raw_name) == expected
