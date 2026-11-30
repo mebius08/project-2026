@@ -1,8 +1,7 @@
-"""Opt-in HTTP integration tests for an already running project container.
+"""Opt-in HTTP integration tests for a running PostgreSQL-backed web app.
 
 Run with DOTA_TEST_BASE_URL=http://127.0.0.1:8080. CI sets this only after the
-container's readiness check. No server, database, Docker or network download is
-started by pytest; ordinary local unit-test runs skip these external checks.
+Compose readiness check. Ordinary local unit-test runs skip these checks.
 """
 
 import os
@@ -17,7 +16,7 @@ pytestmark = pytest.mark.integration
 def server():
     base_url = os.environ.get("DOTA_TEST_BASE_URL")
     if not base_url:
-        pytest.skip("Set DOTA_TEST_BASE_URL to the running Docker app to enable HTTP tests")
+        pytest.skip("Set DOTA_TEST_BASE_URL to the running web app to enable HTTP tests")
     with httpx.Client(base_url=base_url, timeout=5, trust_env=False) as client:
         yield client
 
@@ -31,8 +30,9 @@ def test_matches_returns_json_list_over_http(server):
     assert all(isinstance(match, dict) and "source_match_id" in match for match in matches)
 
 
-def test_unknown_match_returns_404_over_http(server):
-    response = server.get("/api/matches/course_ci/no-such-match")
+@pytest.mark.parametrize("suffix", ["", "/economy", "/pov"])
+def test_unknown_match_returns_404_over_http(server, suffix):
+    response = server.get(f"/api/matches/course_ci/no-such-match{suffix}")
     assert response.status_code == 404
     assert response.headers["content-type"].startswith("application/json")
     assert response.json()["detail"] == "Historical match not found."

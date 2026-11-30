@@ -1,8 +1,7 @@
 """REST API for historical Dota 2 match analytics."""
 
-import os
 from pathlib import Path
-from typing import Annotated, Literal, Protocol, cast, runtime_checkable
+from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -11,10 +10,9 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from app.history.domain import HistoricalMatch
-from app.storage import SQLiteRepository
+from app.storage.postgres import PostgresMatchRepository
 
 
-DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent / "data" / "autopilot.db"
 PROJECT_NAME = "Dota 2 Analytics"
 PROJECT_DESCRIPTION = (
     "Команды, турниры и результаты сохранённых матчей. "
@@ -26,21 +24,6 @@ templates = Jinja2Templates(
 router = APIRouter(prefix="/api")
 
 
-class MatchRepository(Protocol):
-    def list_historical_matches(self) -> list[HistoricalMatch]: ...
-
-    def get_historical_match_by_source(
-        self, source: str, source_match_id: str
-    ) -> HistoricalMatch | None: ...
-
-
-@runtime_checkable
-class MatchEconomyRepository(Protocol):
-    def list_historical_match_economy(
-        self, source: str, source_match_id: str
-    ) -> list[dict[str, int | float]]: ...
-
-
 class HistoricalEconomySnapshot(BaseModel):
     actual_game_time_seconds: float
     replay_tick: int
@@ -50,13 +33,6 @@ class HistoricalEconomySnapshot(BaseModel):
     dire_current_gold: int
     radiant_total_xp: int
     dire_total_xp: int
-
-
-@runtime_checkable
-class MatchPOVRepository(Protocol):
-    def list_historical_match_pov(
-        self, source: str, source_match_id: str
-    ) -> list[dict[str, int | float | str | None]]: ...
 
 
 class HistoricalPOVSnapshot(BaseModel):
@@ -72,13 +48,13 @@ class HistoricalPOVSnapshot(BaseModel):
     nearest_visible_enemy_status: str
 
 
-def get_repository(request: Request) -> MatchRepository:
-    return cast(MatchRepository, request.app.state.repository)
+def get_repository(request: Request) -> PostgresMatchRepository:
+    return cast(PostgresMatchRepository, request.app.state.repository)
 
 
 @router.get("/matches", response_model=list[HistoricalMatch])
 def list_matches(
-    repository: Annotated[MatchRepository, Depends(get_repository)],
+    repository: Annotated[PostgresMatchRepository, Depends(get_repository)],
 ) -> list[HistoricalMatch]:
     return repository.list_historical_matches()
 
@@ -87,7 +63,7 @@ def list_matches(
 def get_match(
     source: str,
     source_match_id: str,
-    repository: Annotated[MatchRepository, Depends(get_repository)],
+    repository: Annotated[PostgresMatchRepository, Depends(get_repository)],
 ) -> HistoricalMatch:
     match = repository.get_historical_match_by_source(source, source_match_id)
     if match is None:
@@ -102,13 +78,8 @@ def get_match(
 def get_match_economy(
     source: str,
     source_match_id: str,
-    repository: Annotated[MatchRepository, Depends(get_repository)],
+    repository: Annotated[PostgresMatchRepository, Depends(get_repository)],
 ) -> list[dict[str, int | float]]:
-    if not isinstance(repository, MatchEconomyRepository):
-        raise HTTPException(
-            status_code=501,
-            detail="Historical match economy is not supported by this database backend.",
-        )
     get_match(source, source_match_id, repository)
     return repository.list_historical_match_economy(source, source_match_id)
 
@@ -120,36 +91,14 @@ def get_match_economy(
 def get_match_pov(
     source: str,
     source_match_id: str,
-    repository: Annotated[MatchRepository, Depends(get_repository)],
+    repository: Annotated[PostgresMatchRepository, Depends(get_repository)],
 ) -> list[dict[str, int | float | str | None]]:
-    if not isinstance(repository, MatchPOVRepository):
-        raise HTTPException(
-            status_code=501,
-            detail="Historical match POV is not supported by this database backend.",
-        )
     get_match(source, source_match_id, repository)
     return repository.list_historical_match_pov(source, source_match_id)
 
 
-def create_app(db_path: str | Path | None = None) -> FastAPI:
-    """Create an application with the explicitly selected database backend."""
-    backend = os.environ.get("DOTA_ANALYTICS_DB_BACKEND", "sqlite").strip().lower()
-    repository: MatchRepository
-    if backend == "sqlite":
-        selected_path = (
-            Path(db_path)
-            if db_path is not None
-            else Path(os.environ.get("DOTA_ANALYTICS_DB_PATH", DEFAULT_DB_PATH))
-        )
-        repository = SQLiteRepository(selected_path)
-    elif backend == "postgresql":
-        if db_path is not None:
-            raise ValueError("db_path is only supported by the SQLite backend.")
-        from app.storage.postgres import PostgresMatchRepository
-
-        repository = PostgresMatchRepository.from_env()
-    else:
-        raise ValueError("DOTA_ANALYTICS_DB_BACKEND must be sqlite or postgresql.")
+def create_app() -> FastAPI:
+    repository = PostgresMatchRepository.from_env()
     application = FastAPI(
         title="Dota 2 Live Analytics & Prediction Platform",
         docs_url=None,
@@ -176,7 +125,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     @application.get("/archive", response_class=HTMLResponse)
     def archive(
         request: Request,
-        repository: Annotated[MatchRepository, Depends(get_repository)],
+        repository: Annotated[PostgresMatchRepository, Depends(get_repository)],
         team: str = "",
         limit: Annotated[int, Query(ge=1, le=200)] = 50,
     ) -> HTMLResponse:

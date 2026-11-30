@@ -9,13 +9,18 @@ name: University web CI
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   web:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    defaults:
-      run:
-        shell: bash
+    env:
+      COMPOSE_PROJECT_NAME: dota-analytics-ci
+      POSTGRES_PASSWORD: ci-only-password
+      DOTA_ANALYTICS_WEB_PORT: "18000"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -34,50 +39,27 @@ jobs:
           python -m ruff check --select I,BLE001 app.py stats.py text_utils.py prices.py \
             tests/test_stats.py tests/test_text_utils.py tests/test_prices.py tests/test_course_web.py tests/test_app.py
 
-      - name: Build web image
-        run: docker build --tag dota-analytics-web:ci .
+      - name: Start the web app and isolated PostgreSQL
+        run: docker compose up --build -d --wait --wait-timeout 120
 
-      - name: Start container with disposable SQLite volume
-        run: >-
-          docker run --detach --name dota-analytics-ci
-          --publish 127.0.0.1:18000:5001
-          --mount type=volume,destination=/data
-          --env DOTA_ANALYTICS_DB_BACKEND=sqlite
-          --env DOTA_ANALYTICS_DB_PATH=/data/ci.sqlite3
-          dota-analytics-web:ci
-
-      - name: Wait for readiness and check published HTTP port
-        timeout-minutes: 1
-        run: |
-          for attempt in {1..15}; do
-            echo "HTTP check attempt ${attempt}/15"
-            if python tools/check_api.py --base-url http://127.0.0.1:18000; then
-              exit 0
-            fi
-            if [ "$(docker inspect --format '{{.State.Running}}' dota-analytics-ci)" != "true" ]; then
-              echo "Container exited before the HTTP checks passed."
-              exit 1
-            fi
-            sleep 2
-          done
-          echo "Container did not pass the HTTP checks within 15 attempts."
-          exit 1
+      - name: Check published HTTP port
+        run: python tools/check_api.py --base-url http://127.0.0.1:18000
 
       - name: Unit and Docker HTTP integration tests
         env:
           DOTA_TEST_BASE_URL: http://127.0.0.1:18000
         run: >-
-          python -m pytest -v tests/test_api.py tests/test_check_api.py tests/test_postgres_api.py
+          python -m pytest -v tests/test_check_api.py tests/test_postgres_api.py
           tests/test_course_web.py tests/test_text_utils.py tests/test_prices.py tests/test_stats.py
           tests/test_app.py
 
       - name: Docker logs on failure
         if: failure()
-        run: docker logs dota-analytics-ci || true
+        run: docker compose logs --no-color web db
 
-      - name: Remove test container and temporary SQLite volume
+      - name: Stop isolated test services
         if: always()
-        run: docker rm --force --volumes dota-analytics-ci || true
+        run: docker compose down
 
   publish:
     needs: web
@@ -94,9 +76,6 @@ jobs:
       cancel-in-progress: false
     env:
       IMAGE_NAME: ghcr.io/mebius08/dota-analytics-web
-    defaults:
-      run:
-        shell: bash
     steps:
       - uses: actions/checkout@v7
         with:

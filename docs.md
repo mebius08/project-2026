@@ -2,8 +2,7 @@
 
 ## GET /api/matches
 
-Returns the historical match records stored in the configured SQLite or
-PostgreSQL database.
+Returns the historical match records stored in PostgreSQL.
 The endpoint does not fetch external data or generate match records.
 
 **Parameters:** none. There are no path or query parameters and no request body.
@@ -79,7 +78,7 @@ An unknown pair returns HTTP `404`:
 ```
 
 Database connection, query and decoding errors produce HTTP `500`, not `404`
-or an empty successful response. Both backends use parameterized queries.
+or an empty successful response. The repository uses parameterized queries.
 
 ## GET /api/matches/{source}/{source_match_id}/economy
 
@@ -130,13 +129,6 @@ For PostgreSQL, an unknown catalog pair returns HTTP `404` with
 `{"detail": "Historical match not found."}`. An existing match without snapshots
 returns HTTP `200` and `[]`. Connection, query and decoding errors, including a
 missing economy table, produce HTTP `500`; they are not empty successful results.
-
-For the SQLite backend, this capability is unsupported, regardless of whether
-the match exists. Requests return HTTP `501`:
-
-```json
-{"detail": "Historical match economy is not supported by this database backend."}
-```
 
 ## GET /api/matches/{source}/{source_match_id}/pov
 
@@ -209,39 +201,17 @@ are nearby. Hidden coordinates, GLOBAL values and future targets are not exposed
 For PostgreSQL, an unknown catalog pair returns HTTP `404` with
 `{"detail": "Historical match not found."}`. An existing match without POV rows
 returns HTTP `200` and `[]`. Database connection/query and response validation
-errors produce HTTP `500`, including a missing POV table; no SQLite fallback or
-empty successful result masks them.
+errors produce HTTP `500`, including a missing POV table.
 
-SQLite does not support this capability, regardless of whether the match exists.
-Requests return HTTP `501`:
+## Database connection
 
-```json
-{"detail": "Historical match POV is not supported by this database backend."}
-```
-
-## Database selection and errors
-
-Start the server from the repository root:
+For a direct launch, export `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`,
+`POSTGRES_USER` and `POSTGRES_PASSWORD`, then start the web app:
 
 ```bash
-python -m uvicorn app.api:create_app --factory --host 127.0.0.1 --port 8000
+python app.py
 ```
 
-The default backend is SQLite with the repository's existing `data/autopilot.db`.
-To select another file, set `DOTA_ANALYTICS_DB_PATH` before starting the server.
-Relative configured paths are resolved from the current working directory. Python callers
-can use `create_app(db_path=...)`; an explicit path takes precedence over the
-environment variable.
-
-For SQLite, application creation initializes the existing schema through
-`SQLiteRepository`. A missing database file is created with empty tables; no match
-data is inserted. Database initialization errors prevent startup. Database errors
-while reading matches produce HTTP `500`; they are not converted to an empty
-successful response. The browser interface at `GET /` loads records from this
-endpoint.
-
-Set `DOTA_ANALYTICS_DB_BACKEND=postgresql` to use the PostgreSQL adapter with the
-same JSON response contract. This requires `POSTGRES_HOST`, `POSTGRES_PORT`,
-`POSTGRES_DB`, `POSTGRES_USER` and `POSTGRES_PASSWORD`; `db_path` is then invalid.
-Only the historical match table is initialized. Initialization and read errors
-are propagated, without a fallback to SQLite. See the README for Compose startup.
+The app initializes the historical match table and opens at
+http://127.0.0.1:5001/. Database initialization errors prevent startup. See
+[the README](README.md#postgresql-with-docker-compose) for Compose startup.

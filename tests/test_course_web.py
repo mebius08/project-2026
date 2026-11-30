@@ -1,6 +1,7 @@
 import importlib.util
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -10,10 +11,11 @@ from tests.history_test_helpers import make_historical_match
 
 
 @pytest.fixture
-def web(tmp_path, monkeypatch):
-    monkeypatch.setenv("DOTA_ANALYTICS_DB_BACKEND", "sqlite")
-    application = api.create_app(tmp_path / "course.sqlite3")
-    return TestClient(application), application.state.repository
+def web(monkeypatch):
+    repository = Mock(spec=api.PostgresMatchRepository)
+    repository.list_historical_matches.return_value = []
+    monkeypatch.setattr(api.PostgresMatchRepository, "from_env", lambda: repository)
+    return TestClient(api.create_app()), repository
 
 
 def test_project_templates_static_files_and_json_remain_available(web, monkeypatch):
@@ -27,6 +29,10 @@ def test_project_templates_static_files_and_json_remain_available(web, monkeypat
         assert "bootstrap@5.3.8" in response.text
         assert response.text.index("bootstrap@5.3.8") < response.text.index("/static/css/style.css")
         assert "/static/img/cat.svg" in response.text
+        if path == "/":
+            assert '<html lang="ru">' in response.text
+            assert "История матчей" in response.text
+            assert 'fetch("/api/matches"' in response.text
     css, image = client.get("/static/css/style.css"), client.get("/static/img/cat.svg")
     assert css.status_code == image.status_code == 200
     assert css.headers["content-type"].startswith("text/css")
@@ -36,27 +42,31 @@ def test_project_templates_static_files_and_json_remain_available(web, monkeypat
     assert client.get("/static/.env").status_code == 404
 
 
-def test_server_rendered_archive_uses_actual_storage_filter_and_limit(web):
+def test_server_rendered_archive_filters_repository_matches_and_limits_results(web):
     client, repository = web
     first = replace(make_historical_match("archive-1"), source="replay_clarity", source_match_id="archive-1",
                     team_a_name="Team Spirit", team_b_name="Example Opponent", winner_name=None,
                     winner_side=None, tournament_name=None)
     second = replace(first, id="archive-2", source_match_id="archive-2", team_a_name="Team Liquid")
-    repository.save_historical_match(first)
-    repository.save_historical_match(second)
+    third = replace(first, id="archive-3", source_match_id="archive-3", team_b_name="Another Opponent")
+    repository.list_historical_matches.return_value = [first, second, third]
+    repository.get_historical_match_by_source.return_value = first
     page = client.get("/archive?team=SPIRIT&limit=1")
     assert page.status_code == 200
     assert "Team Spirit" in page.text and "Example Opponent" in page.text
     assert "Team Liquid" not in page.text and "Нет данных" in page.text
+    assert "Another Opponent" not in page.text
     assert "/api/matches/replay_clarity/archive-1" in page.text
-    assert len(client.get("/api/matches").json()) == 2
+    assert len(client.get("/api/matches").json()) == 3
     assert client.get("/api/matches/replay_clarity/archive-1").json()["team_a_name"] == "Team Spirit"
 
 
 def test_query_and_stored_text_are_html_escaped(web):
     client, repository = web
     unsafe = '<script>alert("demo")</script>'
-    repository.save_historical_match(replace(make_historical_match("escaped"), team_a_name=unsafe))
+    repository.list_historical_matches.return_value = [
+        replace(make_historical_match("escaped"), team_a_name=unsafe)
+    ]
     page = client.get("/archive", params={"team": unsafe})
     assert page.status_code == 200
     assert unsafe not in page.text and "&lt;script&gt;" in page.text

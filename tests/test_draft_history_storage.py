@@ -3,6 +3,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.request import Request
 
+import pytest
+
+from app import cli
 from app.draft_history import (
     OPENDOTA_SOURCE,
     OPENDOTA_USER_AGENT,
@@ -13,6 +16,7 @@ from app.draft_history import (
     fetch_opendota_pro_match_rows,
     historical_dota_game_id,
     map_opendota_match_detail,
+    opendota,
 )
 from app.storage import SQLiteRepository, get_connection
 
@@ -110,6 +114,26 @@ def test_draft_game_upsert_is_idempotent_and_replaces_actions(tmp_path: Path) ->
     assert len(repository.list_historical_draft_actions(mapped.game.id)) == len(
         mapped.actions
     )
+
+
+def test_cli_syncs_opendota_drafts_and_reports_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db_path = tmp_path / "drafts.db"
+    monkeypatch.setattr(
+        opendota, "fetch_opendota_pro_match_rows", lambda **_: [{"match_id": 1001}]
+    )
+    monkeypatch.setattr(
+        opendota, "fetch_opendota_match_detail", lambda match_id, **_: _opendota_payload()
+    )
+
+    assert cli.main([
+        "sync-drafts", "--provider", "opendota", "--db", str(db_path),
+        "--since", "2025-12-31", "--until", "2026-01-02", "--max-pages", "1",
+    ]) == 0
+    assert "Inserted: 1" in capsys.readouterr().out
+    assert cli.main(["draft-history-status", "--provider", "opendota", "--db", str(db_path)]) == 0
+    assert "Games with complete 5v5 picks: 1" in capsys.readouterr().out
 
 
 def test_conflicting_draft_winner_is_rejected(tmp_path: Path) -> None:

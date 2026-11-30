@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "dota-betting-autopilot"
 version = "0.1.0"
-description = "Rule-based paper betting autopilot MVP for Dota 2 research."
+description = "Historical analytics and prediction research for professional Dota 2."
 requires-python = ">=3.11"
 dependencies = [
     "catboost>=1.2.7",
@@ -16,7 +16,6 @@ dependencies = [
     "pandas>=2.2.0",
     "psycopg[binary]>=3.3.3",
     "PyYAML>=6.0",
-    "pytest>=8.0",
     "scikit-learn>=1.5.0",
     "uvicorn>=0.44.0",
     "zstandard>=0.25.0",
@@ -25,9 +24,8 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "httpx>=0.28.1",
-    "mypy>=1.10",
+    "pytest>=8.0",
     "ruff>=0.5",
-    "types-PyYAML>=6.0",
 ]
 
 [tool.setuptools.packages.find]
@@ -49,7 +47,3 @@ markers = [
 [tool.ruff]
 line-length = 88
 target-version = "py311"
-
-[[tool.mypy.overrides]]
-module = ["catboost", "joblib", "pandas", "sklearn.*"]
-ignore_missing_imports = true

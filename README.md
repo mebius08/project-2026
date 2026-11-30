@@ -1,130 +1,79 @@
 # Dota 2 Analytics — project-2026
 
-Course repository: [mebius08/project-2026](https://github.com/mebius08/project-2026).
-Course work is developed on the default `university` branch, so a normal clone
-includes the course server and CI. The older `master` branch remains available.
-An existing local checkout
-may still be named `dota-betting-autopilot`; its folder does not need to be moved.
-
 ## About
 
-This course project explores live analytics and win-probability predictions for
-professional Dota 2 matches. The current web application serves a historical
-match browser at `/` and a JSON API at `/api/matches`, using FastAPI and either
-SQLite or PostgreSQL. It runs in Docker; the minimal web dependencies are pinned
-in `requirements-web.txt`. The project performs research and paper simulations,
-without executing real bets. The course topic is **Dota 2 match analytics and prediction**. Course
-requirements are implemented in this main repository, as agreed with the instructor.
+This course project collects professional Dota 2 match data, parses replays and
+builds historical game states for prediction research. The FastAPI site shows
+the match archive, economy and team observations from PostgreSQL.
+The course requirements and submission map are in
+[Practices L2-L6](docs/university-practices.md).
 
-The course implementation and task mapping are documented in
-[Practices L2-L6](docs/university-practices.md). FastAPI is used as permitted in
-L4/L5; the container listens on **5001**. The existing host port stays **8000**.
+The research goal is to forecast short-horizon game state and win probability
+for a selected professional map as new observations arrive. A forecast needs
+observation and prediction timestamps, a model identity and a measure of
+uncertainty and data quality. The historical training allowlist does not define
+LIVE eligibility; that depends on source coverage and model applicability.
+Current adapters have limited LIVE coverage. The legacy simulator uses virtual
+bets; real bet execution is outside the project scope.
 
-This repository covers the project-specific requirements. Separate Classroom
-practice assignments are graded in their own assigned repositories: passing
-this project's CI does not submit those assignments. See the submission map in
-the practice guide before checking individual laboratory marks.
+## Quick Start
 
-For a small web-only development environment (no replay/ML dependencies):
+For the existing match archive, use [Docker Compose](#postgresql-with-docker-compose).
+To run the web app directly against a PostgreSQL instance reachable from your host:
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-web-dev.txt
+```
+
+Export `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER` and
+`POSTGRES_PASSWORD` for that instance, then start the web app:
+
+```bash
 .venv/bin/python app.py --reload
 ```
 
 Open http://127.0.0.1:5001/ or the server-rendered
-http://127.0.0.1:5001/archive?team=Spirit&limit=20. An empty database is supported.
-The launcher does not read `.env`; SQLite remains the default outside Compose.
+http://127.0.0.1:5001/archive?team=Spirit&limit=20. The launcher uses the
+environment of the current shell. Compose's database port is internal to Docker.
+
+Install the full project in a Python environment for replay processing and ML:
+
+```bash
+python -m pip install -e '.[dev]'
+python -m app.cli --help
+```
+
+`pyproject.toml` defines the full installation. The web requirements keep
+the Docker image and course CI free of replay and ML libraries.
 
 ```bash
 .venv/bin/python -m ruff check .
-.venv/bin/python -m pytest -q tests/test_api.py tests/test_check_api.py \
+.venv/bin/python -m pytest -q tests/test_check_api.py \
   tests/test_postgres_api.py tests/test_course_web.py tests/test_text_utils.py \
   tests/test_prices.py tests/test_stats.py tests/test_app.py
 ```
 
-`tests/test_app.py` contains four real HTTP integration tests. Without
-`DOTA_TEST_BASE_URL` they skip, so unit tests do not require a running server.
-To check a Docker container on host port 8080, set
-`DOTA_TEST_BASE_URL=http://127.0.0.1:8080` and run
-`.venv/bin/python -m pytest tests/test_app.py -v`. CI sets the URL after starting
-the container and passing its readiness check; see the L6 section in the linked
-practice guide for the full local Docker command.
-
-The target product is a universal, on-demand, medium-frequency LIVE predictor
-for professional Dota 2. The user selects an individual map/match (distinct from
-a series), can attach after play has started, and receives repeated predictions
-as new observations arrive. The research focus is short-horizon changes in game
-state and win probabilities; approximately five minutes is a research direction,
-not a fixed horizon or update interval. Frequent updates must not artificially
-create position switches.
-
-The target output is structured predictions with horizons, observation and
-prediction timestamps, model identity, uncertainty, and data-quality information.
-Missing, stale, or out-of-distribution inputs must be reported and may prevent a
-numerical prediction; missing observations must not be fabricated. A decision
-engine, BUY/SELL/HOLD commands, position switching, cash-out, and bet execution
-are outside the current product scope. Market-reaction predictions require
-separate reliable historical and LIVE market data. These are target requirements,
-not a claim that existing provider adapters supply a complete LIVE feed.
-
-EWC 2026 is a historical baseline, not a LIVE runtime restriction. Historical
-training eligibility is separate from LIVE inference eligibility: a tournament
-name outside the training whitelist alone must not reject a selected LIVE match.
-Inference still requires adequate source coverage and model applicability.
-
-The existing legacy rule-based MVP supports Dota 2 betting research. It can run a scoped tournament
-session, collect fake matches/odds/streamer speech opinions, score bet
-candidates, select a small number of candidates, and record paper bets.
-
-No real money is used. The project does not click bookmaker sites, bypass
-captchas, parse private bookmaker accounts, or execute real bets. `auto` mode is
-intentionally a safe stub:
-
-```text
-Auto execution is intentionally not implemented.
-Use an official permitted API adapter only.
-```
-
-## Quick Start
-
-```bash
-cd project-2026
-pip install -e ".[dev]"
-pytest
-python -m app.main
-```
-
-If you prefer `requirements.txt`:
-
-```bash
-cd project-2026
-pip install -r requirements.txt
-pytest
-python -m app.main
-```
+`tests/test_app.py` runs HTTP checks when `DOTA_TEST_BASE_URL` is set.
+See [the L6 guide](docs/university-practices.md#l6-test-the-running-docker-application)
+for a Compose smoke test with an isolated PostgreSQL.
 
 ## Run for development
 
-From the project root on macOS (or Linux), with sufficient free disk space:
+With the [Compose configuration](#postgresql-with-docker-compose) set up:
 
 ```bash
-docker build -t dota-analytics-web:dev .
-docker run --rm --name dota-analytics-dev \
-  -p 127.0.0.1:8001:5001 \
-  -v "$(pwd)/app:/srv/app/app:ro" \
-  -v "$(pwd)/app.py:/srv/app/app.py:ro" \
-  dota-analytics-web:dev \
-  python app.py --host 0.0.0.0 --port 5001 --reload
+docker compose up -d --wait db
+docker compose build web
+docker compose run --rm -p 127.0.0.1:8001:5001 \
+  --volume "$PWD/app:/srv/app/app:ro" \
+  --volume "$PWD/app.py:/srv/app/app.py:ro" \
+  web python app.py --host 0.0.0.0 --reload
 ```
 
-Open http://127.0.0.1:8001/. Python source, templates and static assets are
-bind-mounted. Python changes reload the development server; template/CSS/image
-changes are visible after refreshing the page. This uses disposable SQLite
-storage inside the container, with no host database mounted. Rebuild after
-changing dependencies. The ingestion script's 40 GiB reserve applies to replay
-downloads, not to these web-image builds.
+Open http://127.0.0.1:8001/. This server reads the same PostgreSQL archive as the
+regular Compose web service. Python changes reload the server. Refresh the page
+to see template and asset changes.
 
 The `/` handler passes the project name and description to
 `app/templates/index.html`. Bootstrap 5.3.8 loads before the project's
@@ -155,70 +104,14 @@ coverage and validation before their API contracts are defined.
 
 ## Analytics REST API
 
-From the repository root, using the project's Python environment:
+With the local server running, check the page and API from another terminal:
 
 ```bash
-python -m pip install -e ".[dev]"
-python -m uvicorn app.api:create_app --factory --host 127.0.0.1 --port 8000
+python tools/check_api.py --base-url http://127.0.0.1:5001
 ```
 
-Open **http://127.0.0.1:8000/** to browse historical matches. The responsive page
-loads records from the API and shows loading, empty-database, and error states.
-Use **Обновить список** to reload the data.
-
-With the server running, check both the page and the API from another terminal:
-
-```bash
-python tools/check_api.py --base-url http://127.0.0.1:8000
-```
-
-`--base-url` is optional and defaults to the address above. The HTTPX client
-checks HTTP 200 and the HTML/JSON response types, accepts an empty match array,
-and prints `OK` or `FAIL` for each endpoint. Requests time out after 10 seconds.
-Exit codes: `0` for success, `1` for failed checks, `2` for invalid CLI arguments.
-
-`GET http://127.0.0.1:8000/api/matches` returns historical matches from the
-existing SQLite database, `data/autopilot.db` by default. Set
-`DOTA_ANALYTICS_DB_PATH` to select another SQLite file. An empty database returns
-`[]`. The server uses the existing repository and starts independently of the
-CLI scenarios. See [the endpoint documentation](docs.md) for the response format.
-
-### Run the web server in Docker
-
-From the repository root, with Docker running:
-
-```bash
-docker build -t dota-analytics-web .
-docker volume create dota-analytics-data
-docker run --rm -d --name dota-analytics \
-  -p 127.0.0.1:8000:5001 \
-  --mount type=volume,source=dota-analytics-data,target=/data \
-  -e DOTA_ANALYTICS_DB_PATH=/data/history.sqlite3 \
-  dota-analytics-web
-```
-
-After startup, open **http://127.0.0.1:8000/** and run the existing check-client
-from the host's project Python environment:
-
-```bash
-python tools/check_api.py --base-url http://127.0.0.1:8000
-```
-
-The image uses official Python 3.14 slim and installs FastAPI, Uvicorn, the
-PostgreSQL driver and their runtime dependencies from `requirements-web.txt`.
-Local databases, replays, caches and research outputs are excluded from the build context.
-A new volume starts with an empty database; no match records are generated.
-The named volume retains SQLite data when the container stops:
-
-```bash
-docker stop dota-analytics
-```
-
-To use an existing SQLite directory, replace the volume mount with
-`--mount type=bind,source=/absolute/path/to/sqlite-directory,target=/data` and set
-`DOTA_ANALYTICS_DB_PATH` to the file's container path. The container runs as
-UID/GID `10001:10001`; the mounted directory and database must be writable by
-that user. Server logs are available with `docker logs dota-analytics`.
+The checker defaults to port 8000 for Compose. See
+[the endpoint documentation](docs.md) for response formats.
 
 ### Web image in GitHub Container Registry
 
@@ -262,18 +155,10 @@ Open **http://127.0.0.1:8000/**. If port 8000 is already occupied, set
 Compose waits for PostgreSQL's healthcheck before starting the web service;
 the web healthcheck verifies that `/api/matches` can read the database.
 
-Compose explicitly sets `DOTA_ANALYTICS_DB_BACKEND=postgresql` and connects to
-service `db` using `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`,
-`POSTGRES_USER` and `POSTGRES_PASSWORD`. On application startup, the PostgreSQL
-adapter creates just the `historical_matches` table needed for the existing JSON
-contract. It inserts no match records and does not import SQLite data. A fresh
-database returns `[]`. Connection and schema errors prevent startup; subsequent
-database read failures return HTTP 500, with no fallback to SQLite.
-
-Outside Compose, `DOTA_ANALYTICS_DB_BACKEND` defaults to `sqlite` and the existing
-`DOTA_ANALYTICS_DB_PATH` behavior is unchanged. For a direct PostgreSQL launch,
-explicitly export `DOTA_ANALYTICS_DB_BACKEND=postgresql` and all five connection
-variables above. The local Uvicorn launcher does not automatically load `.env`.
+The web service connects to `db:5432` inside Docker. At startup it ensures that
+`historical_matches` exists. A fresh database has an empty archive. Separate
+import commands populate matches and telemetry. Startup connection or schema
+errors prevent startup. Later database read errors return HTTP 500.
 
 PostgreSQL data persists in the `postgres-data` named volume. These commands
 show logs and stop the services while retaining that volume:
@@ -464,17 +349,9 @@ tools procedure above and rebuild the image to include the new SQL file first.
 
 ## Legacy paper research pipeline
 
-1. Load `config.example.yaml`.
-2. Start a session for a tournament keyword.
-3. Fetch fake Dota matches and filter them by tournament scope.
-4. Fetch fake odds snapshots and fake streamer utterances.
-5. Build streamer speech/opinion signals with simple keyword rules.
-6. Score markets with rule-based quality, phase, odds, streamer, and riskophile
-   components.
-7. Select up to `max_bets_per_match` candidates above threshold.
-8. In `paper` mode, record virtual bets in memory.
-9. Persist the session and paper bets to SQLite.
-10. Build a summary report from stored paper bets.
+Run `python -m app.main` for the demo in `config.example.yaml`. It uses fake
+matches and odds, scores candidates and saves virtual bets in SQLite. The CLI
+below supports the same research workflow with a manual transcript.
 
 ## Modes
 
@@ -516,7 +393,7 @@ Typical workflow:
 3. The bot reads the transcript, scores candidates, and records paper bets.
 4. Paper trading data is stored in `data/autopilot.db`.
 5. Use `report` to inspect stored paper trading history.
-6. Delete `data/autopilot.db` for a clean research start.
+6. Pass `--db` with a separate path for an isolated research run.
 
 ## UX CLI Helpers
 
@@ -651,7 +528,7 @@ betting, bookmaker automation, or financial advice.
 
 `python -m app.fonbet_history export` is a separate, bounded utility for the
 authenticated user's own coupon history. It is not connected to the
-STRATZ/OpenDota ingestion pipeline, does not place bets, and does not run
+OpenDota ingestion pipeline, does not place bets, and does not run
 concurrent requests.
 
 Put the saved coupon-summary export at the default local path:
@@ -1440,208 +1317,6 @@ Historical draft/source status:
   `dota-betting-autopilot/1.0`.
 - Free OpenDota still remains limited by rate/rate-limit concerns for the
   intended historical backfill scale.
-- STRATZ Default Token GraphQL was tested and closed after even the minimal
-  `matches(ids: [Long]!) { id }` path returned `PERMISSION_RESTRICTED`
-  / `User is not an admin`. GraphQL schema richness does not change that access
-  decision.
-- STRATZ public `/match/<Valve match id>` pages were separately investigated
-  using ordinary public HTML and embedded client page state only. The public
-  page probe uses no STRATZ token, no login, no browser automation, and no auth
-  bypass.
-- The public-page source-contract decision is `STRATZ_PUBLIC_SUFFICIENT` for
-  proceeding to a production historical ingestion/backfill design, with the
-  limitations documented in `docs/public_match_page_data_feasibility.md`.
-- The production-shaped STRATZ public-page ingestion adapter now lives behind
-  `sync-drafts --provider stratz-public`. It uses the same historical Dota game
-  repository namespace as draft sync, stores source provenance as
-  `stratz_public`, and preserves the public source-contract limitations instead
-  of promoting partial fields.
-- The post-adapter live gate is now
-  `STRATZ_PUBLIC_READY_FOR_BOUNDED_BACKFILL`: the single-match shallow-root
-  regression was fixed, the repeated regression match returned `UNCHANGED`, and
-  a seven-match bounded live source-shape canary completed with patches
-  `177`/`180`/`182`, recognized `pgl`, `the_international`, and `dreamleague`
-  families, zero parse failures, zero ingestion-critical invariant failures, and
-  seven storage successes.
-
-Probe STRATZ as a free historical game data candidate without writing to the
-database:
-
-```powershell
-$env:STRATZ_TOKEN = "<your STRATZ Default Token>"
-python -m app.cli probe-stratz-history --sample-size 12 --match-id 8886013461 --match-id 8886005043
-```
-
-The STRATZ command is a read-only feasibility probe, not a production sync. It
-uses `STRATZ_TOKEN` from the environment, never prints the token, does not
-persist responses, and reports field-by-field coverage before any future source
-promotion decision. When automatic professional-match discovery is not verified
-by the live schema, pass repeated `--match-id` values; explicit IDs are batched
-at the currently observed STRATZ limit of 10 per request. See
-`docs/stratz_historical_data_feasibility.md`.
-
-Probe public professional Dota match pages without a token, login, browser
-automation, or database writes:
-
-```powershell
-python -m app.cli probe-public-match-pages --source stratz --delay-seconds 1 --match-id 8886013461 --match-id 8886005043
-```
-
-The public-page probe uses an honest project User-Agent, checks robots policy,
-fetches pages sequentially, parses only public HTML/embedded page state, and
-prints provenance-aware coverage. It is a feasibility probe, not a production
-crawler. The 12-match EWC smoke sample supports POST_DRAFT training and
-PRE_MAP/historical features with limitations, but it does not prove a real-time
-live feed, historical bookmaker cash-out prices, complete ordered pick/ban
-sequence semantics, item timing, kill timelines, or objective timelines. See
-`docs/public_match_page_data_feasibility.md`.
-
-Ingest explicit STRATZ public match pages into the historical draft/game store
-without GraphQL, browser automation, authentication, or broad crawling:
-
-```powershell
-python -m app.cli sync-drafts --provider stratz-public --db data/autopilot.db --match-id 8886013461 --delay-seconds 1 --max-retries 1
-```
-
-The STRATZ public adapter checks robots policy, fetches ordinary public
-`/match/<Valve match id>` HTML sequentially with the project User-Agent, and
-optionally reads directly referenced public JSON/page-data resources. It is
-bounded by explicit `--match-id` values, reports per-match outcomes such as
-`INGESTED`, `UPDATED`, `UNCHANGED`, `NOT_FOUND`, `FETCH_FAILED`,
-`PARSE_FAILED`, and `SOURCE_INCOMPLETE`, and renders aggregate canary counts.
-The report distinguishes `LIVE_REQUEST_EXECUTED` from evidence-derived statuses
-such as `LIVE_SINGLE_OR_HOMOGENEOUS_SAMPLE`,
-`LIVE_CANARY_CRITICAL_FAILURE`, and
-`LIVE_MULTI_FAMILY_CANARY_COMPLETED`. A completed bounded source-shape canary
-selects `STRATZ_PUBLIC_READY_FOR_BOUNDED_BACKFILL`; this means deliberately
-scoped backfill may be designed next, not unlimited crawling, real-time feed
-support, production SLA, objective/item/kill timeline support, or historical
-bookmaker odds support.
-
-Draft persistence is relational. `historical_dota_games` stores source/provider
-game identity, parent series identity when available, nullable explicit
-cross-provider link, timestamps, source-local teams, winner, game number,
-best-of, series score before game when safely available, Team A side
-(`radiant`/`dire`), optional trusted patch provenance, and draft completeness.
-`historical_draft_actions` stores deterministic action order, pick/ban,
-team/side, optional team source ID, and stable hero ID. Upsert is idempotent by
-`source + source_game_id`; repeated sync does not duplicate actions, and
-conflicting source identity or winner semantics are rejected instead of silently
-merged.
-
-STRATZ public-page final player state and advantage trajectories are stored in
-small side tables rather than pretending they are ordered draft actions.
-`historical_dota_player_final_stats` stores player account ID, side/team
-association, hero, final K/D/A, final economy/farm/damage summaries, and final
-inventory. `historical_dota_advantage_points` stores gold/XP advantage curves
-by Valve match ID with `source_index`, optional raw `source_time_value`,
-optional `normalized_time_seconds`, and an explicit
-`time_semantics_status`. Number-only public curves remain
-`source_index_unstable`; downstream code must not treat those indices as
-canonical elapsed match seconds.
-
-The bounded source-readiness backfill manifest is
-`stratz-public-trajectory-v1`. It is an explicit 18-match list built from the
-repository-documented live STRATZ public-page evidence: the 12-match EWC smoke
-sample plus the 7-match multi-family source-shape canary, with overlap removed
-and fixture-only IDs excluded. It is intentionally much smaller than a crawl:
-14 IDs were already persisted in the local STRATZ public game store at manifest
-selection time and 4 were documented EWC smoke IDs not yet persisted. The
-bounded live manifest run inserted those 4 rows, so the current local corpus has
-all 18 manifest IDs persisted on the original development machine. This does
-not establish that the database or model artifacts exist in a new checkout.
-
-```powershell
-python -m app.cli sync-drafts --provider stratz-public --db data/autopilot.db --manifest stratz-public-trajectory-v1 --delay-seconds 1 --max-retries 1
-```
-
-`sync-drafts --manifest` reuses the same STRATZ public sync path as repeated
-`--match-id` values. It remains sequential, conservative, idempotent, and
-bounded to the named manifest; already ingested matches can return `UNCHANGED`
-without creating duplicate rows.
-
-Audit the persisted STRATZ trajectory corpus without network calls:
-
-```powershell
-python -m app.cli stratz-trajectory-audit --db data/autopilot.db
-```
-
-The audit reports corpus identity, player/composition normalization, gold and
-XP point-count distributions, gold/XP pairing, temporal semantics status,
-patch-level source-shape variance, family-level source-shape variance, and the
-trajectory corpus architecture decision. The recorded audit on the original
-development machine found 18
-persisted `stratz_public` games, 18 games with both gold and XP curves, 1,626
-total advantage points, equal gold/XP point counts for every persisted game,
-and no duplicate or non-monotonic stored source indices. It also found 0
-explicit source-time values and 0 normalized elapsed-second values; all audited
-points remain `source_index_unstable`.
-
-Investigate the unresolved time-axis contract with a bounded public-page
-diagnostic:
-
-```powershell
-python -m app.cli stratz-trajectory-time-diagnostic --db data/autopilot.db --delay-seconds 1 --inspect-client-assets --max-client-assets 4
-```
-
-The diagnostic checks representative manifest matches
-`8011794134`, `8346430978`, and `8886013461` across the ordinary public
-Overview route. It reports the graph route's robots-policy decision without
-fetching the disallowed route. Optional client inspection is limited to
-same-origin `/_next/static/*.js` script and script-preload assets directly
-referenced by the allowed Overview HTML; it does not execute JavaScript or
-crawl chunks. The diagnostic also reports decoded state counts, trajectory
-source paths and raw shapes, adjacent coordinate candidates,
-duration/point-count relationships from the persisted corpus, timed item rows,
-and ordered draft sequence evidence.
-
-The live Overview inspection found five directly referenced static JavaScript
-assets, but none contained either exact gold/XP trajectory field identifier or
-a deterministic index-to-elapsed-time mapping. The exact 18-match relationship
-`point_count = floor(duration_seconds / 60) + 2` therefore remains
-corroborative only. It does not prove the likely `(source_index - 1) * 60`
-mapping, so persisted trajectory coordinates remain unnormalized.
-
-Timed item evidence requires explicit item ID plus time pairs; final inventory
-does not count as timed item data. Ordered draft rows require explicit order,
-pick/ban kind, side, and hero. Action number alone does not prove pick/ban
-kind, but explicit source phase/kind fields can support ordered draft semantics
-when they are associated with the draft rows.
-
-Current trajectory-corpus decision:
-
-```text
-STRATZ_PUBLIC_READY_FOR_BOUNDED_BACKFILL
-        ->
-bounded trajectory backfill manifest
-        ->
-trajectory corpus audit
-        ->
-TRAJECTORY_TIME_SEMANTICS_UNRESOLVED
-        ->
-STRATZ_TRAJECTORY_CORPUS_NEEDS_SOURCE_SEMANTICS_WORK
-```
-
-Target prediction roadmap: the primary research direction is short-horizon
-game-state and probability changes, approximately `t -> t + 5 minutes`, with
-horizons validated against available data. Final match win probability remains
-useful as long-horizon context, an auxiliary target, or a baseline. The target
-decomposition is game-state trajectory prediction, then win-probability changes,
-and, where supported by data, market probability/odds reaction modeling, ending
-in structured predictions with uncertainty and data-quality information.
-Decision engines, position execution, and cash-out policy are outside scope;
-existing paper components remain legacy research tools. STRATZ historical
-match trajectories provide game-state trajectory data; they do not provide
-historical bookmaker probability or odds trajectories, so market-reaction work
-will require a separate bookmaker odds-history dataset or prospectively collected
-odds time series.
-
-Next roadmap step: resolve or further evidence STRATZ public trajectory temporal
-coordinate semantics from the approved public embedded page state before
-defining real `t -> t+5 minute` window labels. Do not train trajectory models,
-choose alignment/interpolation semantics, or fall back to final-winner-only work
-while `source_index_unstable` remains unresolved.
-
 Post-draft features represent hero IDs as categorical values in the provider
 namespace, for example `opendota:hero:100`; hero ID `100` is not treated as
 numerically larger than hero ID `10`. Team A and Team B pick slots preserve

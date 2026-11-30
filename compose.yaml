@@ -6,7 +6,6 @@ services:
     ports:
       - "127.0.0.1:${DOTA_ANALYTICS_WEB_PORT:-8000}:5001"
     environment:
-      DOTA_ANALYTICS_DB_BACKEND: postgresql
       POSTGRES_HOST: db
       POSTGRES_PORT: "5432"
       POSTGRES_DB: ${POSTGRES_DB:-dota_analytics}

@@ -1,6 +1,7 @@
 from argparse import ArgumentParser, ArgumentTypeError, Namespace
 from collections.abc import Callable, Mapping, Sequence
 from datetime import date, datetime, time as datetime_time, timezone
+from functools import partial
 import math
 import os
 from pathlib import Path
@@ -147,10 +148,12 @@ def ensure_transcript_file(path: str | Path) -> None:
         transcript_path.write_text("", encoding="utf-8")
 
 
-def create_parser() -> ArgumentParser:
+def create_parser(
+    *, sleep_func: Callable[[float], None] = time.sleep
+) -> ArgumentParser:
     parser = ArgumentParser(
         prog="python -m app.cli",
-        description="Run the Dota paper betting autopilot from a transcript file.",
+        description="Tools for Dota 2 match data, replay analysis and prediction research.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -158,12 +161,14 @@ def create_parser() -> ArgumentParser:
         "run-once",
         help="Run one paper autopilot pass.",
     )
+    run_once_parser.set_defaults(_handler=_run_once_command)
     _add_common_run_options(run_once_parser)
 
     loop_parser = subparsers.add_parser(
         "loop",
         help="Run multiple paper autopilot passes.",
     )
+    loop_parser.set_defaults(_handler=partial(_loop_command, sleep_func=sleep_func))
     _add_common_run_options(loop_parser)
     loop_parser.add_argument(
         "--interval-seconds",
@@ -182,6 +187,7 @@ def create_parser() -> ArgumentParser:
         "report",
         help="Show paper trading history from SQLite.",
     )
+    report_parser.set_defaults(_handler=_report_command)
     report_parser.add_argument(
         "--db",
         type=Path,
@@ -201,6 +207,7 @@ def create_parser() -> ArgumentParser:
         "fetch-matches",
         help="Fetch read-only real match metadata from a provider.",
     )
+    fetch_matches_parser.set_defaults(_handler=_fetch_matches_command)
     fetch_matches_parser.add_argument(
         "--provider",
         choices=("pandascore",),
@@ -228,6 +235,9 @@ def create_parser() -> ArgumentParser:
         "fetch-opendota-live",
         help="Fetch the current bounded OpenDota live-game snapshot.",
     )
+    fetch_opendota_live_parser.set_defaults(
+        _handler=partial(_fetch_opendota_live_command, sleep_func=sleep_func)
+    )
     fetch_opendota_live_parser.add_argument(
         "--league-id",
         action="append",
@@ -245,6 +255,9 @@ def create_parser() -> ArgumentParser:
     fetch_pro_replays_parser = subparsers.add_parser(
         "fetch-pro-replays",
         help="Download replays only from the exact tournament allowlist.",
+    )
+    fetch_pro_replays_parser.set_defaults(
+        _handler=partial(_fetch_pro_replays_command, sleep_func=sleep_func)
     )
     fetch_pro_replays_parser.add_argument(
         "--league-id",
@@ -298,6 +311,7 @@ def create_parser() -> ArgumentParser:
         "sync-history",
         help="Sync bounded historical Dota match data from a provider.",
     )
+    sync_history_parser.set_defaults(_handler=_sync_history_command)
     sync_history_parser.add_argument(
         "--provider",
         choices=("pandascore",),
@@ -345,11 +359,12 @@ def create_parser() -> ArgumentParser:
 
     sync_drafts_parser = subparsers.add_parser(
         "sync-drafts",
-        help="Sync bounded historical Dota game draft data from a provider.",
+        help="Sync a bounded OpenDota draft history window.",
     )
+    sync_drafts_parser.set_defaults(_handler=_sync_drafts_command)
     sync_drafts_parser.add_argument(
         "--provider",
-        choices=("opendota", "stratz-public"),
+        choices=("opendota",),
         required=True,
     )
     sync_drafts_parser.add_argument(
@@ -369,22 +384,6 @@ def create_parser() -> ArgumentParser:
         help="UTC end date for provider game history, YYYY-MM-DD.",
     )
     sync_drafts_parser.add_argument(
-        "--match-id",
-        action="append",
-        default=[],
-        help=(
-            "Explicit Valve match ID for the stratz-public provider. Repeat for "
-            "a bounded canary set."
-        ),
-    )
-    sync_drafts_parser.add_argument(
-        "--manifest",
-        help=(
-            "Named bounded STRATZ public trajectory backfill manifest. "
-            "Use instead of repeated --match-id."
-        ),
-    )
-    sync_drafts_parser.add_argument(
         "--page-size",
         type=_pandascore_page_size,
         default=100,
@@ -402,169 +401,11 @@ def create_parser() -> ArgumentParser:
         default=10.0,
         help="HTTP timeout in seconds.",
     )
-    sync_drafts_parser.add_argument(
-        "--delay-seconds",
-        type=_non_negative_float,
-        default=1.0,
-        help="Sequential delay between stratz-public page requests.",
-    )
-    sync_drafts_parser.add_argument(
-        "--max-retries",
-        type=_non_negative_int,
-        default=1,
-        help="Bounded retries for retryable stratz-public transport failures.",
-    )
-    sync_drafts_parser.add_argument(
-        "--retry-backoff-seconds",
-        type=_non_negative_float,
-        default=1.0,
-        help="Backoff between retryable stratz-public attempts.",
-    )
-    sync_drafts_parser.add_argument(
-        "--skip-referenced-resources",
-        action="store_true",
-        help="Do not fetch JSON/page-data resources directly referenced by pages.",
-    )
-
-    stratz_probe_parser = subparsers.add_parser(
-        "probe-stratz-history",
-        help="Run a read-only STRATZ historical game data feasibility probe.",
-    )
-    stratz_probe_parser.add_argument(
-        "--sample-size",
-        type=_positive_int,
-        default=12,
-        help="Representative sample size to probe, default 12.",
-    )
-    stratz_probe_parser.add_argument(
-        "--match-id",
-        action="append",
-        default=[],
-        help=(
-            "Explicit STRATZ/Valve match ID to probe. Repeat for multiple "
-            "matches. If omitted, the command tries STRATZ match discovery."
-        ),
-    )
-    stratz_probe_parser.add_argument(
-        "--timeout",
-        type=_positive_float,
-        default=10.0,
-        help="HTTP timeout in seconds.",
-    )
-    stratz_probe_parser.add_argument(
-        "--delay-seconds",
-        type=_non_negative_float,
-        default=1.0,
-        help="Sequential delay between match requests.",
-    )
-
-    public_pages_probe_parser = subparsers.add_parser(
-        "probe-public-match-pages",
-        help="Run a read-only public match page data feasibility probe.",
-    )
-    public_pages_probe_parser.add_argument(
-        "--source",
-        choices=("stratz", "sofascore"),
-        default="stratz",
-        help="Public page source to probe.",
-    )
-    public_pages_probe_parser.add_argument(
-        "--match-id",
-        action="append",
-        default=[],
-        help=(
-            "Valve/source match ID to probe. Repeat for multiple matches. "
-            "STRATZ URLs are built as /match/<id>."
-        ),
-    )
-    public_pages_probe_parser.add_argument(
-        "--page-url",
-        action="append",
-        default=[],
-        help=(
-            "Explicit public match page URL to probe. Useful for sources whose "
-            "page slug is not derivable from a Valve match ID."
-        ),
-    )
-    public_pages_probe_parser.add_argument(
-        "--timeout",
-        type=_positive_float,
-        default=10.0,
-        help="HTTP timeout in seconds.",
-    )
-    public_pages_probe_parser.add_argument(
-        "--delay-seconds",
-        type=_non_negative_float,
-        default=1.0,
-        help="Sequential delay between public page requests.",
-    )
-    public_pages_probe_parser.add_argument(
-        "--skip-referenced-resources",
-        action="store_true",
-        help="Do not fetch JSON/page-data resources directly referenced by pages.",
-    )
-
-    stratz_trajectory_audit_parser = subparsers.add_parser(
-        "stratz-trajectory-audit",
-        help="Audit persisted STRATZ public gold/XP trajectory corpus.",
-    )
-    stratz_trajectory_audit_parser.add_argument(
-        "--db",
-        type=Path,
-        default=Path("data") / "autopilot.db",
-        help="SQLite database path.",
-    )
-
-    stratz_trajectory_time_parser = subparsers.add_parser(
-        "stratz-trajectory-time-diagnostic",
-        help="Run a bounded STRATZ public trajectory-time source diagnostic.",
-    )
-    stratz_trajectory_time_parser.add_argument(
-        "--db",
-        type=Path,
-        default=Path("data") / "autopilot.db",
-        help="SQLite database path for persisted corpus duration/count analysis.",
-    )
-    stratz_trajectory_time_parser.add_argument(
-        "--match-id",
-        action="append",
-        default=[],
-        help=(
-            "Explicit corpus Valve match ID to diagnose. Repeat for multiple "
-            "matches. Defaults to patch 177/180/182 representatives."
-        ),
-    )
-    stratz_trajectory_time_parser.add_argument(
-        "--timeout",
-        type=_positive_float,
-        default=10.0,
-        help="HTTP timeout in seconds.",
-    )
-    stratz_trajectory_time_parser.add_argument(
-        "--delay-seconds",
-        type=_non_negative_float,
-        default=1.0,
-        help="Sequential delay between representative match diagnostics.",
-    )
-    stratz_trajectory_time_parser.add_argument(
-        "--inspect-client-assets",
-        action="store_true",
-        help=(
-            "Also inspect a bounded number of public static JavaScript assets "
-            "directly referenced by allowed Overview HTML."
-        ),
-    )
-    stratz_trajectory_time_parser.add_argument(
-        "--max-client-assets",
-        type=_non_negative_int,
-        default=4,
-        help="Maximum page-referenced public client assets to inspect.",
-    )
-
     sync_rosters_parser = subparsers.add_parser(
         "sync-rosters",
         help="Sync bounded historical Dota roster data from a provider.",
     )
+    sync_rosters_parser.set_defaults(_handler=_sync_rosters_command)
     sync_rosters_parser.add_argument(
         "--provider",
         choices=("pandascore",),
@@ -593,6 +434,7 @@ def create_parser() -> ArgumentParser:
         "history-status",
         help="Show offline historical Dota dataset status.",
     )
+    history_status_parser.set_defaults(_handler=_history_status_command)
     history_status_parser.add_argument(
         "--db",
         type=Path,
@@ -604,6 +446,7 @@ def create_parser() -> ArgumentParser:
         "draft-history-status",
         help="Show offline historical Dota game/draft dataset status.",
     )
+    draft_history_status_parser.set_defaults(_handler=_draft_history_status_command)
     draft_history_status_parser.add_argument(
         "--db",
         type=Path,
@@ -612,7 +455,7 @@ def create_parser() -> ArgumentParser:
     )
     draft_history_status_parser.add_argument(
         "--provider",
-        choices=("opendota", "stratz-public"),
+        choices=("opendota",),
         default="opendota",
         help="Draft data provider namespace to inspect.",
     )
@@ -621,6 +464,7 @@ def create_parser() -> ArgumentParser:
         "roster-status",
         help="Show offline historical Dota roster dataset status.",
     )
+    roster_status_parser.set_defaults(_handler=_roster_status_command)
     roster_status_parser.add_argument(
         "--db",
         type=Path,
@@ -632,6 +476,7 @@ def create_parser() -> ArgumentParser:
         "lineage-status",
         help="Show offline derived roster lineage status.",
     )
+    lineage_status_parser.set_defaults(_handler=_lineage_status_command)
     lineage_status_parser.add_argument(
         "--db",
         type=Path,
@@ -651,6 +496,7 @@ def create_parser() -> ArgumentParser:
         "feature-status",
         help="Show offline point-in-time historical feature readiness.",
     )
+    feature_status_parser.set_defaults(_handler=_feature_status_command)
     feature_status_parser.add_argument(
         "--db",
         type=Path,
@@ -676,6 +522,7 @@ def create_parser() -> ArgumentParser:
         "ewc-status",
         help="Show persisted EWC 2026 Dota match scope status.",
     )
+    ewc_status_parser.set_defaults(_handler=_ewc_status_command)
     ewc_status_parser.add_argument(
         "--db",
         type=Path,
@@ -687,6 +534,7 @@ def create_parser() -> ArgumentParser:
         "fetch-odds",
         help="Fetch read-only real Dota 2 odds from a provider.",
     )
+    fetch_odds_parser.set_defaults(_handler=_fetch_odds_command)
     fetch_odds_parser.add_argument(
         "--provider",
         choices=("oddspapi",),
@@ -708,6 +556,7 @@ def create_parser() -> ArgumentParser:
         "export-bets",
         help="Export persisted paper bets to CSV.",
     )
+    export_bets_parser.set_defaults(_handler=_export_bets_command)
     export_bets_parser.add_argument(
         "--db",
         type=Path,
@@ -725,6 +574,7 @@ def create_parser() -> ArgumentParser:
         "export-candidates",
         help="Export persisted bet candidates to CSV.",
     )
+    export_candidates_parser.set_defaults(_handler=_export_candidates_command)
     export_candidates_parser.add_argument(
         "--db",
         type=Path,
@@ -742,6 +592,7 @@ def create_parser() -> ArgumentParser:
         "export-utterances",
         help="Export persisted streamer utterances to CSV.",
     )
+    export_utterances_parser.set_defaults(_handler=_export_utterances_command)
     export_utterances_parser.add_argument(
         "--db",
         type=Path,
@@ -759,6 +610,7 @@ def create_parser() -> ArgumentParser:
         "export-history",
         help="Export persisted historical Dota matches to CSV.",
     )
+    export_history_parser.set_defaults(_handler=_export_history_command)
     export_history_parser.add_argument(
         "--db",
         type=Path,
@@ -776,6 +628,7 @@ def create_parser() -> ArgumentParser:
         "import-settlements",
         help="Import paper bet settlements from CSV.",
     )
+    import_settlements_parser.set_defaults(_handler=_import_settlements_command)
     import_settlements_parser.add_argument(
         "--db",
         type=Path,
@@ -793,6 +646,7 @@ def create_parser() -> ArgumentParser:
         "import-replay-trajectory",
         help="Validate and store one compact replay trajectory JSON artifact.",
     )
+    import_replay_trajectory_parser.set_defaults(_handler=_import_replay_trajectory_command)
     import_replay_trajectory_parser.add_argument(
         "--input",
         type=Path,
@@ -809,6 +663,9 @@ def create_parser() -> ArgumentParser:
     build_replay_trajectory_dataset_parser = subparsers.add_parser(
         "build-replay-trajectory-dataset",
         help="Build deterministic team-level replay trajectory CSV files.",
+    )
+    build_replay_trajectory_dataset_parser.set_defaults(
+        _handler=_build_replay_trajectory_dataset_command
     )
     build_replay_trajectory_dataset_parser.add_argument(
         "--input-dir",
@@ -827,6 +684,9 @@ def create_parser() -> ArgumentParser:
         "build-replay-state-training-set",
         help="Build deterministic replay state-alpha training features.",
     )
+    build_replay_state_training_set_parser.set_defaults(
+        _handler=_build_replay_state_training_set_command
+    )
     build_replay_state_training_set_parser.add_argument(
         "--dataset-dir",
         type=Path,
@@ -844,6 +704,9 @@ def create_parser() -> ArgumentParser:
         "evaluate-replay-state-baseline",
         help="Evaluate deterministic replay state-alpha baselines.",
     )
+    evaluate_replay_state_baseline_parser.set_defaults(
+        _handler=_evaluate_replay_state_baseline_command
+    )
     evaluate_replay_state_baseline_parser.add_argument(
         "--training-dir",
         type=Path,
@@ -860,6 +723,9 @@ def create_parser() -> ArgumentParser:
     evaluate_replay_state_tournament_holdout_parser = subparsers.add_parser(
         "evaluate-replay-state-tournament-holdout",
         help="Evaluate replay state alpha with an explicit tournament holdout.",
+    )
+    evaluate_replay_state_tournament_holdout_parser.set_defaults(
+        _handler=_evaluate_replay_state_tournament_holdout_command
     )
     evaluate_replay_state_tournament_holdout_parser.add_argument(
         "--training-dir",
@@ -898,6 +764,7 @@ def create_parser() -> ArgumentParser:
         "build-replay-state-model",
         help="Build a deterministic replay state-alpha CatBoost model bundle.",
     )
+    build_replay_state_model_parser.set_defaults(_handler=_build_replay_state_model_command)
     build_replay_state_model_parser.add_argument(
         "--training-dir",
         type=Path,
@@ -928,6 +795,7 @@ def create_parser() -> ArgumentParser:
         "score-replay-state-model",
         help="Score one replay state with a validated model bundle.",
     )
+    score_replay_state_model_parser.set_defaults(_handler=_score_replay_state_model_command)
     score_replay_state_model_parser.add_argument(
         "--model-dir",
         type=Path,
@@ -951,6 +819,7 @@ def create_parser() -> ArgumentParser:
         "score-replay-state-history",
         help="Score normalized replay state history with a validated model bundle.",
     )
+    score_replay_state_history_parser.set_defaults(_handler=_score_replay_state_history_command)
     score_replay_state_history_parser.add_argument(
         "--model-dir",
         type=Path,
@@ -974,6 +843,7 @@ def create_parser() -> ArgumentParser:
         "ingest-live-state-snapshot",
         help="Persist one normalized live state and emit the current raw signal.",
     )
+    ingest_live_state_snapshot_parser.set_defaults(_handler=_ingest_live_state_snapshot_command)
     ingest_live_state_snapshot_parser.add_argument(
         "--model-dir",
         type=Path,
@@ -1003,6 +873,7 @@ def create_parser() -> ArgumentParser:
         "ingest-dota-gsi-payload",
         help="Normalize and ingest one sanitized Dota spectator GSI payload.",
     )
+    ingest_dota_gsi_payload_parser.set_defaults(_handler=_ingest_dota_gsi_payload_command)
     ingest_dota_gsi_payload_parser.add_argument(
         "--model-dir",
         type=Path,
@@ -1032,6 +903,7 @@ def create_parser() -> ArgumentParser:
         "run-dota-gsi-live",
         help="Run a bounded local Dota GSI live state listener.",
     )
+    run_dota_gsi_live_parser.set_defaults(_handler=_run_dota_gsi_live_command)
     run_dota_gsi_live_parser.add_argument(
         "--host",
         default="127.0.0.1",
@@ -1084,6 +956,7 @@ def create_parser() -> ArgumentParser:
         "sync-live-state-jsonl",
         help="Process newly appended complete normalized live state JSONL records.",
     )
+    sync_live_state_jsonl_parser.set_defaults(_handler=_sync_live_state_jsonl_command)
     sync_live_state_jsonl_parser.add_argument(
         "--model-dir",
         type=Path,
@@ -1125,6 +998,7 @@ def create_parser() -> ArgumentParser:
         "capture-dota-gsi-probe",
         help="Capture a bounded set of local Dota GSI spectator payloads.",
     )
+    capture_dota_gsi_probe_parser.set_defaults(_handler=_capture_dota_gsi_probe_command)
     capture_dota_gsi_probe_parser.add_argument(
         "--host",
         default="127.0.0.1",
@@ -1165,6 +1039,7 @@ def create_parser() -> ArgumentParser:
         "inspect-dataset",
         help="Show offline data readiness for ML training and evaluation.",
     )
+    inspect_dataset_parser.set_defaults(_handler=_inspect_dataset_command)
     inspect_dataset_parser.add_argument(
         "--db",
         type=Path,
@@ -1176,6 +1051,7 @@ def create_parser() -> ArgumentParser:
         "open-bets",
         help="List unsettled paper bets.",
     )
+    open_bets_parser.set_defaults(_handler=_open_bets_command)
     open_bets_parser.add_argument(
         "--db",
         type=Path,
@@ -1189,6 +1065,7 @@ def create_parser() -> ArgumentParser:
         "settle-bet",
         help="Manually settle a paper bet.",
     )
+    settle_bet_parser.set_defaults(_handler=_settle_bet_command)
     settle_bet_parser.add_argument(
         "--db",
         type=Path,
@@ -1206,6 +1083,7 @@ def create_parser() -> ArgumentParser:
         "train-ml",
         help="Train the optional ML scoring model from settled paper bets.",
     )
+    train_ml_parser.set_defaults(_handler=_train_ml_command)
     train_ml_parser.add_argument(
         "--db",
         type=Path,
@@ -1224,6 +1102,7 @@ def create_parser() -> ArgumentParser:
         "ml-status",
         help="Show ML training data readiness.",
     )
+    ml_status_parser.set_defaults(_handler=_ml_status_command)
     ml_status_parser.add_argument(
         "--db",
         type=Path,
@@ -1236,6 +1115,7 @@ def create_parser() -> ArgumentParser:
         "train-historical-ml",
         help="Train Historical ML v2 match winner model from historical matches.",
     )
+    train_historical_ml_parser.set_defaults(_handler=_train_historical_ml_command)
     train_historical_ml_parser.add_argument(
         "--db",
         type=Path,
@@ -1259,6 +1139,7 @@ def create_parser() -> ArgumentParser:
         "historical-ml-status",
         help="Show Historical ML v2 data and artifact readiness.",
     )
+    historical_ml_status_parser.set_defaults(_handler=_historical_ml_status_command)
     historical_ml_status_parser.add_argument(
         "--db",
         type=Path,
@@ -1282,6 +1163,7 @@ def create_parser() -> ArgumentParser:
         "evaluate-historical-ml",
         help="Evaluate an existing Historical ML v2 model on current data.",
     )
+    evaluate_historical_ml_parser.set_defaults(_handler=_evaluate_historical_ml_command)
     evaluate_historical_ml_parser.add_argument(
         "--db",
         type=Path,
@@ -1305,6 +1187,7 @@ def create_parser() -> ArgumentParser:
         "diagnose-historical-ml",
         help="Run read-only Historical ML baseline and CatBoost diagnostics.",
     )
+    diagnose_historical_ml_parser.set_defaults(_handler=_diagnose_historical_ml_command)
     diagnose_historical_ml_parser.add_argument(
         "--db",
         type=Path,
@@ -1322,6 +1205,7 @@ def create_parser() -> ArgumentParser:
         "draft-ml-status",
         help="Show POST_DRAFT map ML readiness and artifact status.",
     )
+    draft_ml_status_parser.set_defaults(_handler=_draft_ml_status_command)
     draft_ml_status_parser.add_argument(
         "--db",
         type=Path,
@@ -1339,6 +1223,7 @@ def create_parser() -> ArgumentParser:
         "train-draft-ml",
         help="Train only the POST_DRAFT map CatBoost model.",
     )
+    train_draft_ml_parser.set_defaults(_handler=_train_draft_ml_command)
     train_draft_ml_parser.add_argument(
         "--db",
         type=Path,
@@ -1356,6 +1241,7 @@ def create_parser() -> ArgumentParser:
         "evaluate-draft-ml",
         help="Evaluate an existing POST_DRAFT map model without retraining.",
     )
+    evaluate_draft_ml_parser.set_defaults(_handler=_evaluate_draft_ml_command)
     evaluate_draft_ml_parser.add_argument(
         "--db",
         type=Path,
@@ -1373,6 +1259,7 @@ def create_parser() -> ArgumentParser:
         "evaluate-ml",
         help="Backtest ML scoring against rule-based scoring on settled paper bets.",
     )
+    evaluate_ml_parser.set_defaults(_handler=_evaluate_ml_command)
     evaluate_ml_parser.add_argument(
         "--db",
         type=Path,
@@ -1402,6 +1289,7 @@ def create_parser() -> ArgumentParser:
         "analyze-edge",
         help="Inspect market probability and estimated edge from stored data.",
     )
+    analyze_edge_parser.set_defaults(_handler=_analyze_edge_command)
     analyze_edge_parser.add_argument(
         "--db",
         type=Path,
@@ -1434,6 +1322,7 @@ def create_parser() -> ArgumentParser:
         "show-transcript",
         help="Show recent transcriptions from transcript file.",
     )
+    show_transcript_parser.set_defaults(_handler=_show_transcript_command)
     show_transcript_parser.add_argument(
         "--transcript",
         type=Path,
@@ -1451,6 +1340,7 @@ def create_parser() -> ArgumentParser:
         "add-utterance",
         help="Add one utterance to a transcript file.",
     )
+    add_utterance_parser.set_defaults(_handler=_add_utterance_command)
     add_utterance_parser.add_argument(
         "--transcript",
         type=Path,
@@ -1473,6 +1363,7 @@ def create_parser() -> ArgumentParser:
         "clear-transcript",
         help="Clear a transcript file.",
     )
+    clear_transcript_parser.set_defaults(_handler=_clear_transcript_command)
     clear_transcript_parser.add_argument(
         "--transcript",
         type=Path,
@@ -1484,6 +1375,7 @@ def create_parser() -> ArgumentParser:
         "list-sessions",
         help="List stored paper trading sessions.",
     )
+    list_sessions_parser.set_defaults(_handler=_list_sessions_command)
     list_sessions_parser.add_argument(
         "--db",
         type=Path,
@@ -1495,6 +1387,7 @@ def create_parser() -> ArgumentParser:
         "show-session",
         help="Show one stored paper trading session.",
     )
+    show_session_parser.set_defaults(_handler=_show_session_command)
     show_session_parser.add_argument(
         "--db",
         type=Path,
@@ -1507,6 +1400,7 @@ def create_parser() -> ArgumentParser:
         "show-last-bets",
         help="Show recent paper bets.",
     )
+    show_last_bets_parser.set_defaults(_handler=_show_last_bets_command)
     show_last_bets_parser.add_argument(
         "--db",
         type=Path,
@@ -1528,7 +1422,7 @@ def main(
     argv: Sequence[str] | None = None,
     sleep_func: Callable[[float], None] = time.sleep,
 ) -> int:
-    parser = create_parser()
+    parser = create_parser(sleep_func=sleep_func)
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:
@@ -1537,128 +1431,10 @@ def main(
         return 1
 
     try:
-        if args.command == "run-once":
-            return _run_once_command(args)
-        if args.command == "loop":
-            return _loop_command(args, sleep_func)
-        if args.command == "report":
-            return _report_command(args)
-        if args.command == "fetch-matches":
-            return _fetch_matches_command(args)
-        if args.command == "fetch-opendota-live":
-            return _fetch_opendota_live_command(args, sleep_func)
-        if args.command == "fetch-pro-replays":
-            return _fetch_pro_replays_command(args, sleep_func)
-        if args.command == "sync-history":
-            return _sync_history_command(args)
-        if args.command == "sync-drafts":
-            return _sync_drafts_command(args)
-        if args.command == "probe-stratz-history":
-            return _probe_stratz_history_command(args)
-        if args.command == "probe-public-match-pages":
-            return _probe_public_match_pages_command(args)
-        if args.command == "stratz-trajectory-audit":
-            return _stratz_trajectory_audit_command(args)
-        if args.command == "stratz-trajectory-time-diagnostic":
-            return _stratz_trajectory_time_diagnostic_command(args, sleep_func)
-        if args.command == "sync-rosters":
-            return _sync_rosters_command(args)
-        if args.command == "history-status":
-            return _history_status_command(args)
-        if args.command == "draft-history-status":
-            return _draft_history_status_command(args)
-        if args.command == "roster-status":
-            return _roster_status_command(args)
-        if args.command == "lineage-status":
-            return _lineage_status_command(args)
-        if args.command == "feature-status":
-            return _feature_status_command(args)
-        if args.command == "ewc-status":
-            return _ewc_status_command(args)
-        if args.command == "fetch-odds":
-            return _fetch_odds_command(args)
-        if args.command == "export-bets":
-            return _export_bets_command(args)
-        if args.command == "export-candidates":
-            return _export_candidates_command(args)
-        if args.command == "export-utterances":
-            return _export_utterances_command(args)
-        if args.command == "export-history":
-            return _export_history_command(args)
-        if args.command == "import-settlements":
-            return _import_settlements_command(args)
-        if args.command == "import-replay-trajectory":
-            return _import_replay_trajectory_command(args)
-        if args.command == "build-replay-trajectory-dataset":
-            return _build_replay_trajectory_dataset_command(args)
-        if args.command == "build-replay-state-training-set":
-            return _build_replay_state_training_set_command(args)
-        if args.command == "evaluate-replay-state-baseline":
-            return _evaluate_replay_state_baseline_command(args)
-        if args.command == "evaluate-replay-state-tournament-holdout":
-            return _evaluate_replay_state_tournament_holdout_command(args)
-        if args.command == "build-replay-state-model":
-            return _build_replay_state_model_command(args)
-        if args.command == "score-replay-state-model":
-            return _score_replay_state_model_command(args)
-        if args.command == "score-replay-state-history":
-            return _score_replay_state_history_command(args)
-        if args.command == "ingest-live-state-snapshot":
-            return _ingest_live_state_snapshot_command(args)
-        if args.command == "ingest-dota-gsi-payload":
-            return _ingest_dota_gsi_payload_command(args)
-        if args.command == "run-dota-gsi-live":
-            return _run_dota_gsi_live_command(args)
-        if args.command == "sync-live-state-jsonl":
-            return _sync_live_state_jsonl_command(args)
-        if args.command == "capture-dota-gsi-probe":
-            return _capture_dota_gsi_probe_command(args)
-        if args.command == "inspect-dataset":
-            return _inspect_dataset_command(args)
-        if args.command == "open-bets":
-            return _open_bets_command(args)
-        if args.command == "settle-bet":
-            return _settle_bet_command(args)
-        if args.command == "train-ml":
-            return _train_ml_command(args)
-        if args.command == "ml-status":
-            return _ml_status_command(args)
-        if args.command == "train-historical-ml":
-            return _train_historical_ml_command(args)
-        if args.command == "historical-ml-status":
-            return _historical_ml_status_command(args)
-        if args.command == "evaluate-historical-ml":
-            return _evaluate_historical_ml_command(args)
-        if args.command == "diagnose-historical-ml":
-            return _diagnose_historical_ml_command(args)
-        if args.command == "draft-ml-status":
-            return _draft_ml_status_command(args)
-        if args.command == "train-draft-ml":
-            return _train_draft_ml_command(args)
-        if args.command == "evaluate-draft-ml":
-            return _evaluate_draft_ml_command(args)
-        if args.command == "evaluate-ml":
-            return _evaluate_ml_command(args)
-        if args.command == "analyze-edge":
-            return _analyze_edge_command(args)
-        if args.command == "show-transcript":
-            return _show_transcript_command(args)
-        if args.command == "add-utterance":
-            return _add_utterance_command(args)
-        if args.command == "clear-transcript":
-            return _clear_transcript_command(args)
-        if args.command == "list-sessions":
-            return _list_sessions_command(args)
-        if args.command == "show-session":
-            return _show_session_command(args)
-        if args.command == "show-last-bets":
-            return _show_last_bets_command(args)
+        return args._handler(args)
     except (NotImplementedError, RuntimeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
-
-    parser.print_help()
-    return 1
 
 
 def _add_common_run_options(parser: ArgumentParser) -> None:
@@ -1982,59 +1758,6 @@ def _sync_history_command(args: Namespace) -> int:
 def _sync_drafts_command(args: Namespace) -> int:
     import app.draft_history as draft_history
 
-    if args.provider == "stratz-public":
-        import app.public_pages as public_pages
-
-        manifest_name = getattr(args, "manifest", None)
-        explicit_match_ids = tuple(
-            str(match_id).strip()
-            for match_id in args.match_id
-            if str(match_id).strip()
-        )
-        if manifest_name and explicit_match_ids:
-            print("Use either --manifest or --match-id for stratz-public, not both.")
-            return 1
-        manifest = None
-        if manifest_name:
-            try:
-                manifest = public_pages.get_stratz_public_backfill_manifest(
-                    manifest_name
-                )
-            except ValueError as exc:
-                print(str(exc))
-                return 1
-            match_ids = manifest.match_ids
-        else:
-            match_ids = explicit_match_ids
-
-        if not match_ids:
-            print("At least one --match-id or --manifest is required for stratz-public.")
-            return 1
-        repository = SQLiteRepository(args.db)
-        client = public_pages.PublicPageHttpClient(timeout=args.timeout)
-        try:
-            stratz_result = public_pages.sync_stratz_public_match_pages(
-                repository=repository,
-                match_ids=match_ids,
-                client=client,
-                delay_seconds=args.delay_seconds,
-                max_retries=args.max_retries,
-                retry_backoff_seconds=args.retry_backoff_seconds,
-                fetch_referenced_resources=not args.skip_referenced_resources,
-            )
-        except ValueError as exc:
-            print(str(exc))
-            return 1
-
-        if manifest is not None:
-            print(public_pages.render_stratz_public_backfill_manifest(manifest))
-            print()
-        print(public_pages.render_stratz_public_sync_result(stratz_result))
-        return 0
-
-    if args.provider != "opendota":
-        print(f"Unsupported provider: {args.provider}")
-        return 1
     if args.since is None or args.until is None:
         print("--since and --until are required for provider opendota.")
         return 1
@@ -2085,113 +1808,6 @@ def _sync_drafts_command(args: Namespace) -> int:
         print(f"Warnings: {len(result.warnings)}")
         for warning in result.warnings[:10]:
             print(f"Warning: {warning}")
-    return 0
-
-
-def _probe_stratz_history_command(args: Namespace) -> int:
-    import app.stratz as stratz
-
-    client = stratz.StratzGraphQLClient(timeout=args.timeout)
-    probe = stratz.StratzFeasibilityProbe(client)
-    try:
-        result = probe.run(
-            sample_size=args.sample_size,
-            match_ids=tuple(args.match_id),
-            delay_seconds=args.delay_seconds,
-            real_source=True,
-        )
-    except (
-        stratz.StratzConfigurationError,
-        stratz.StratzRequestError,
-        stratz.StratzResponseError,
-        ValueError,
-    ) as exc:
-        print(str(exc))
-        return 1
-
-    print(stratz.render_probe_result(result))
-    return 0
-
-
-def _probe_public_match_pages_command(args: Namespace) -> int:
-    import app.public_pages as public_pages
-
-    client = public_pages.PublicPageHttpClient(timeout=args.timeout)
-    probe = public_pages.PublicMatchPageProbe(client)
-    try:
-        result = probe.run(
-            source=public_pages.PublicPageSource(args.source),
-            match_ids=tuple(args.match_id),
-            page_urls=tuple(args.page_url),
-            delay_seconds=args.delay_seconds,
-            fetch_referenced_resources=not args.skip_referenced_resources,
-        )
-    except ValueError as exc:
-        print(str(exc))
-        return 1
-
-    print(public_pages.render_public_page_probe_result(result))
-    return 0
-
-
-def _stratz_trajectory_audit_command(args: Namespace) -> int:
-    import app.public_pages as public_pages
-
-    db_path = Path(args.db)
-    print(f"Database: {db_path.as_posix()}")
-    print()
-
-    if not db_path.exists():
-        audit = public_pages.build_stratz_public_trajectory_corpus_audit_from_records(
-            games=(),
-            players_by_game={},
-            points_by_game={},
-        )
-        print(public_pages.render_stratz_public_trajectory_corpus_audit(audit))
-        print()
-        print(
-            f"Database not found: {db_path.as_posix()}. "
-            "Run app.main or app.cli run-once first."
-        )
-        return 0
-
-    repository = SQLiteRepository(db_path)
-    audit = public_pages.build_stratz_public_trajectory_corpus_audit(repository)
-    print(public_pages.render_stratz_public_trajectory_corpus_audit(audit))
-    return 0
-
-
-def _stratz_trajectory_time_diagnostic_command(
-    args: Namespace,
-    sleep_func: Callable[[float], None],
-) -> int:
-    import app.public_pages as public_pages
-
-    db_path = Path(args.db)
-    repository = SQLiteRepository(db_path) if db_path.exists() else None
-    match_ids = tuple(args.match_id) or public_pages.STRATZ_TRAJECTORY_TIME_DIAGNOSTIC_MATCH_IDS
-    client = public_pages.PublicPageHttpClient(timeout=args.timeout)
-    try:
-        result = public_pages.build_stratz_trajectory_time_diagnostic(
-            repository=repository,
-            client=client,
-            match_ids=match_ids,
-            delay_seconds=args.delay_seconds,
-            inspect_client_assets=args.inspect_client_assets,
-            max_client_assets=args.max_client_assets,
-            sleep_func=sleep_func,
-        )
-    except ValueError as exc:
-        print(str(exc))
-        return 1
-
-    print(public_pages.render_stratz_trajectory_time_diagnostic(result))
-    if repository is None:
-        print()
-        print(
-            f"Database not found: {db_path.as_posix()}. "
-            "Persisted duration/count analysis skipped."
-        )
     return 0
 
 
@@ -2280,7 +1896,6 @@ def _draft_history_status_command(args: Namespace) -> int:
     import app.draft_history as draft_history
 
     db_path = Path(args.db)
-    provider = "stratz_public" if args.provider == "stratz-public" else args.provider
     print("Historical Dota draft dataset")
     print(f"Database: {db_path.as_posix()}")
     print(f"Provider: {args.provider}")
@@ -2298,7 +1913,7 @@ def _draft_history_status_command(args: Namespace) -> int:
     repository = SQLiteRepository(db_path)
     status = draft_history.build_draft_history_status(
         repository,
-        provider=provider,
+        provider=args.provider,
     )
     print(f"Historical games: {status.historical_games}")
     print(f"Games with usable winner: {status.games_with_usable_winner}")
@@ -4449,17 +4064,6 @@ def _positive_float(value: str) -> float:
 
     if parsed <= 0:
         raise ArgumentTypeError("must be greater than 0")
-    return parsed
-
-
-def _non_negative_float(value: str) -> float:
-    try:
-        parsed = float(value)
-    except ValueError as exc:
-        raise ArgumentTypeError("must be a number") from exc
-
-    if parsed < 0:
-        raise ArgumentTypeError("must not be negative")
     return parsed
 
 

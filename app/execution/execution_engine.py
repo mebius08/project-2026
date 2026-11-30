@@ -20,10 +20,7 @@ class ExecutionEngine:
     ) -> Bet | None:
         if execution_mode == "paper":
             return self.paper_executor.place(candidate, stake_pct, mode=execution_mode)
-        if execution_mode == "signal":
-            return None
-        if execution_mode == "confirm":
-            # TODO: connect a confirmation UI or CLI before placing anything.
+        if execution_mode in ("signal", "confirm"):
             return None
         if execution_mode == "auto":
             raise NotImplementedError(AUTO_EXECUTION_MESSAGE)

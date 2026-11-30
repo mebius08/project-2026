@@ -19,7 +19,4 @@ local-data/
 /tools/replay_probe/local-libs/
 /tools/replay_probe/output/
 
-__pycache__/
-*.pyc
-
 .env

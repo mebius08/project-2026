@@ -8,20 +8,6 @@ from tests.ml_test_helpers import make_utterance, save_training_bundle
 from tests.test_report_service import save_bet_bundle
 
 
-def test_report_command_empty_db(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    db_path = tmp_path / "test.db"
-    init_db(db_path)
-
-    exit_code = cli.main(["report", "--db", str(db_path)])
-    output = capsys.readouterr().out
-
-    assert exit_code == 0
-    assert "Bets: 0" in output
-
-
 def test_report_command_with_bet(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],

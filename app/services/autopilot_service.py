@@ -4,6 +4,8 @@ from typing import Any
 from uuid import uuid4
 
 from app.collectors import (
+    FakeMatchCollector,
+    FakeOddsCollector,
     MatchCollector,
     OddsCollector,
     StreamerSpeechCollector,
@@ -18,7 +20,7 @@ from app.domain import (
     Session,
     StreamerUtterance,
 )
-from app.execution import ExecutionEngine
+from app.execution import ExecutionEngine, PaperExecutor
 from app.scoring import (
     ScoreBreakdown,
     apply_ml_score,
@@ -160,3 +162,20 @@ class AutopilotService:
                     created_bets.append(bet)
 
         return created_bets
+
+
+def create_autopilot_service(
+    streamer_speech_collector: StreamerSpeechCollector,
+    repository: SQLiteRepository | None = None,
+    ml_predictor: BetScorePredictor | None = None,
+    ml_weight: float = 0.5,
+) -> AutopilotService:
+    return AutopilotService(
+        match_collector=FakeMatchCollector(),
+        odds_collector=FakeOddsCollector(),
+        streamer_speech_collector=streamer_speech_collector,
+        execution_engine=ExecutionEngine(PaperExecutor()),
+        repository=repository,
+        ml_predictor=ml_predictor,
+        ml_weight=ml_weight,
+    )

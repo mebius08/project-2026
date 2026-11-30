@@ -13,12 +13,6 @@ B_TIER_MARKETS = {
     "live_team_total_kills",
     "correct_score",
 }
-C_TIER_MARKETS = {
-    "first_blood",
-    "next_kill",
-    "next_tower",
-    "next_player_kill",
-}
 
 
 def classify_market(market: str) -> str:
