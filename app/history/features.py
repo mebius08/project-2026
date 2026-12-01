@@ -6,6 +6,7 @@ from datetime import datetime
 import math
 from typing import Literal, Protocol
 
+from app.analytics.historical_team_performance import _iterate_strengths, _strength_for_results
 from app.history.domain import HistoricalMatch
 from app.history.competition_scope import (
     HistoricalCompetitionScopePolicy,
@@ -1363,22 +1364,21 @@ def _calculate_opponent_adjusted_strengths(
     team_summaries: Mapping[str, TeamHistorySummary],
     policy: HistoricalFeaturePolicy,
 ) -> dict[str, float]:
-    previous_strengths = {
-        team_key: _base_strength(summary, policy)
-        for team_key, summary in team_summaries.items()
-    }
-
-    for _ in range(policy.opponent_iterations):
-        next_strengths: dict[str, float] = {}
-        for team_key in sorted(team_results):
-            next_strengths[team_key] = _opponent_adjusted_strength_for_result_set(
-                team_results[team_key],
-                previous_strengths,
-                policy,
-            )
-        previous_strengths = next_strengths
-
-    return previous_strengths
+    return _iterate_strengths(
+        {
+            team: [(result.opponent_key, result.won, result.weight) for result in results]
+            for team, results in sorted(team_results.items())
+        },
+        {
+            team: (summary.recency_weighted_win_rate, summary.recency_weighted_matches)
+            for team, summary in team_summaries.items()
+        },
+        iterations=policy.opponent_iterations,
+        neutral_rate=policy.neutral_win_rate,
+        neutral=policy.neutral_strength,
+        shrinkage=policy.low_sample_shrinkage_matches,
+        opponent_factor=policy.opponent_strength_factor,
+    )
 
 
 def _opponent_adjusted_strength_for_results(
@@ -1386,67 +1386,13 @@ def _opponent_adjusted_strength_for_results(
     strength_state: PointInTimeStrengthState,
     policy: HistoricalFeaturePolicy,
 ) -> float:
-    return _opponent_adjusted_strength_for_result_set(
-        results,
+    return _strength_for_results(
+        ((result.opponent_key, result.won, result.weight) for result in results),
         strength_state.opponent_adjusted_strengths,
-        policy,
+        neutral=policy.neutral_strength,
+        shrinkage=policy.low_sample_shrinkage_matches,
+        opponent_factor=policy.opponent_strength_factor,
     )
-
-
-def _opponent_adjusted_strength_for_result_set(
-    results: Iterable[_TeamResult],
-    opponent_strengths: Mapping[str, float],
-    policy: HistoricalFeaturePolicy,
-) -> float:
-    weighted_matches = 0.0
-    weighted_score = 0.0
-    for result in results:
-        result_score = 0.5 if result.won else -0.5
-        opponent_strength = opponent_strengths.get(
-            result.opponent_key,
-            policy.neutral_strength,
-        )
-        weighted_score += result.weight * (
-            result_score + policy.opponent_strength_factor * opponent_strength
-        )
-        weighted_matches += result.weight
-
-    if weighted_matches <= 0:
-        return policy.neutral_strength
-    raw_strength = weighted_score / weighted_matches
-    return _regularize_strength(raw_strength, weighted_matches, policy)
-
-
-def _base_strength(
-    summary: TeamHistorySummary,
-    policy: HistoricalFeaturePolicy,
-) -> float:
-    raw_strength = 2 * (summary.recency_weighted_win_rate - policy.neutral_win_rate)
-    return _regularize_strength(
-        raw_strength,
-        summary.recency_weighted_matches,
-        policy,
-    )
-
-
-def _regularize_strength(
-    raw_strength: float,
-    weighted_matches: float,
-    policy: HistoricalFeaturePolicy,
-) -> float:
-    if weighted_matches <= 0:
-        return policy.neutral_strength
-    shrinkage_denominator = weighted_matches + policy.low_sample_shrinkage_matches
-    shrinkage = (
-        1.0
-        if shrinkage_denominator <= 0
-        else weighted_matches / shrinkage_denominator
-    )
-    value = (
-        policy.neutral_strength * (1 - shrinkage)
-        + raw_strength * shrinkage
-    )
-    return max(-1.0, min(1.0, value))
 
 
 def _team_key(source: str, source_team_id: str) -> str:

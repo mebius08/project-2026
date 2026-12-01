@@ -15,7 +15,10 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app.analytics.historical_match_context import DEFAULT_CACHE_DIR, _match_id, load_historical_match_context
-from app.analytics.historical_team_performance import FIELDS, SOURCE, _positive, build_historical_team_performance
+from app.analytics.historical_team_performance import (
+    DEFAULT_BUFFER_SECONDS, FIELDS, SOURCE, _outside_result_buffer, _positive,
+    build_historical_team_performance,
+)
 from app.storage.postgres import postgres_connection_options_from_env
 from tools.export_historical_experience import OUTPUT, output_path, write_jsonl
 
@@ -23,7 +26,6 @@ from tools.export_historical_experience import OUTPUT, output_path, write_jsonl
 CHECKPOINT = OUTPUT / "target-replays/manifest.json"
 COLUMNS = ("match_id", *FIELDS)
 QUERY = f"SELECT {', '.join(COLUMNS)} FROM public.opendota_pro_matches ORDER BY match_id"
-DEFAULT_BUFFER_SECONDS = 24 * 3600
 
 
 def read_catalog():
@@ -111,7 +113,7 @@ def buffered_history(target, rows, buffer_seconds):
             counts["unknown_timing"] += 1
         elif start + duration >= target["start_time"]:
             counts["estimated_end_not_before_target"] += 1
-        elif start + duration + buffer_seconds >= target["start_time"]:
+        elif not _outside_result_buffer(start + duration, target["start_time"], buffer_seconds):
             counts["within_buffer"] += 1
         else:
             selected.append(row)
@@ -135,7 +137,7 @@ def build_records(targets, rows, buffer_seconds=DEFAULT_BUFFER_SECONDS):
                 if target[field] is not None and stored[field] not in (None, 0) and target[field] != stored[field]:
                     raise ValueError(f"Catalog/context {field} mismatch: {mid}")
         selected, filtering = buffered_history(target, catalog, buffer_seconds)
-        result = build_historical_team_performance(target, selected)
+        result = build_historical_team_performance(target, selected, buffer_seconds=buffer_seconds)
         result.update(replay_sha256=target["replay_sha256"], context_provenance=target["provenance"],
             catalog_coverage=summary, buffer_coverage=filtering,
             temporal_policy=dict(buffer_seconds=buffer_seconds,
@@ -152,7 +154,7 @@ def main(argv=None):
     parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     parser.add_argument("--limit", type=int)
-    parser.add_argument("--buffer-hours", type=int, default=24)
+    parser.add_argument("--buffer-hours", type=int, default=DEFAULT_BUFFER_SECONDS // 3600)
     parser.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
     try:

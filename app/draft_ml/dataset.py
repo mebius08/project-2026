@@ -3,12 +3,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from itertools import combinations
 from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 
+from app.analytics.historical_draft import _DraftHistory
 from app.draft_history import (
     HistoricalDotaGame,
     HistoricalDraftAction,
@@ -177,15 +177,13 @@ def build_draft_map_feature_row(
         and is_draft_game_scope_eligible(prior)
         and has_complete_5v5_picks(prior, actions_by_game.get(prior.id, ()))
     )
-    prior_actions_by_game = {
-        prior.id: tuple(actions_by_game.get(prior.id, ()))
-        for prior in prior_games
-    }
-
-    hero_stats = _hero_stats(prior_games, prior_actions_by_game)
-    synergy_stats = _synergy_stats(prior_games, prior_actions_by_game)
-    matchup_stats = _matchup_stats(prior_games, prior_actions_by_game)
-    familiarity_stats = _team_hero_familiarity(prior_games, prior_actions_by_game)
+    statistics = _DraftHistory()
+    for prior in prior_games:
+        picks = _side_pick_heroes(prior, actions_by_game[prior.id])
+        statistics.add(
+            picks["team_a"], picks["team_b"], _team_key(prior, "team_a"),
+            _team_key(prior, "team_b"), prior.winner_side == "team_a",
+        )
 
     features: dict[str, object] = {}
     features.update(_target_draft_categorical_features(game, actions))
@@ -201,35 +199,9 @@ def build_draft_map_feature_row(
             ),
         }
     )
-    features.update(
-        _hero_history_features(
-            team_a_picks=team_a_picks,
-            team_b_picks=team_b_picks,
-            hero_stats=hero_stats,
-        )
-    )
-    features.update(
-        _synergy_features(
-            team_a_picks=team_a_picks,
-            team_b_picks=team_b_picks,
-            synergy_stats=synergy_stats,
-        )
-    )
-    features.update(
-        _matchup_features(
-            team_a_picks=team_a_picks,
-            team_b_picks=team_b_picks,
-            matchup_stats=matchup_stats,
-        )
-    )
-    features.update(
-        _familiarity_features(
-            game=game,
-            team_a_picks=team_a_picks,
-            team_b_picks=team_b_picks,
-            familiarity_stats=familiarity_stats,
-        )
-    )
+    team_a = statistics.summarize(team_a_picks, team_b_picks, _team_key(game, "team_a"))
+    team_b = statistics.summarize(team_b_picks, team_a_picks, _team_key(game, "team_b"))
+    features.update(_legacy_history_features(team_a, team_b))
     return DraftMapFeatureRow(
         metadata=DraftMapRowMetadata(
             source=game.source,
@@ -311,239 +283,33 @@ def _hero_slots(heroes: Sequence[str], slot_count: int) -> tuple[str, ...]:
     )
 
 
-def _hero_stats(
-    games: Sequence[HistoricalDotaGame],
-    actions_by_game: Mapping[str, Sequence[HistoricalDraftAction]],
-) -> dict[str, tuple[int, int]]:
-    stats: dict[str, tuple[int, int]] = {}
-    for game in games:
-        side_picks = _side_pick_heroes(game, actions_by_game[game.id])
-        for team, heroes in side_picks.items():
-            won = (game.winner_side == team)
-            for hero in heroes:
-                wins, count = stats.get(hero, (0, 0))
-                stats[hero] = (wins + int(won), count + 1)
-    return stats
+def _team_key(game: HistoricalDotaGame, side: str) -> tuple[str, str] | None:
+    team_id = game.team_a_source_id if side == "team_a" else game.team_b_source_id
+    return (game.source, team_id) if team_id is not None else None
 
 
-def _synergy_stats(
-    games: Sequence[HistoricalDotaGame],
-    actions_by_game: Mapping[str, Sequence[HistoricalDraftAction]],
-) -> dict[tuple[str, str], tuple[int, int]]:
-    stats: dict[tuple[str, str], tuple[int, int]] = {}
-    for game in games:
-        side_picks = _side_pick_heroes(game, actions_by_game[game.id])
-        for team, heroes in side_picks.items():
-            won = game.winner_side == team
-            for pair in _hero_pairs(heroes):
-                wins, count = stats.get(pair, (0, 0))
-                stats[pair] = (wins + int(won), count + 1)
-    return stats
-
-
-def _matchup_stats(
-    games: Sequence[HistoricalDotaGame],
-    actions_by_game: Mapping[str, Sequence[HistoricalDraftAction]],
-) -> dict[tuple[str, str], tuple[int, int]]:
-    stats: dict[tuple[str, str], tuple[int, int]] = {}
-    for game in games:
-        side_picks = _side_pick_heroes(game, actions_by_game[game.id])
-        team_a_won = game.winner_side == "team_a"
-        for hero_a in side_picks["team_a"]:
-            for hero_b in side_picks["team_b"]:
-                _add_matchup_result(stats, hero_a, hero_b, team_a_won)
-                _add_matchup_result(stats, hero_b, hero_a, not team_a_won)
-    return stats
-
-
-def _team_hero_familiarity(
-    games: Sequence[HistoricalDotaGame],
-    actions_by_game: Mapping[str, Sequence[HistoricalDraftAction]],
-) -> dict[tuple[str, str], int]:
-    counts: dict[tuple[str, str], int] = {}
-    for game in games:
-        side_picks = _side_pick_heroes(game, actions_by_game[game.id])
-        for team, source_id in (
-            ("team_a", game.team_a_source_id),
-            ("team_b", game.team_b_source_id),
-        ):
-            if source_id is None:
-                continue
-            team_key = f"{game.source}:team:{source_id}"
-            for hero in side_picks[team]:
-                key = (team_key, hero)
-                counts[key] = counts.get(key, 0) + 1
-    return counts
-
-
-def _hero_history_features(
-    *,
-    team_a_picks: Sequence[str],
-    team_b_picks: Sequence[str],
-    hero_stats: Mapping[str, tuple[int, int]],
-) -> dict[str, float]:
-    team_a = _rate_summary(team_a_picks, hero_stats)
-    team_b = _rate_summary(team_b_picks, hero_stats)
-    return {
-        "team_a_hero_prior_win_rate_mean": team_a.mean_rate,
-        "team_b_hero_prior_win_rate_mean": team_b.mean_rate,
-        "team_a_unseen_hero_count": float(team_a.unseen_count),
-        "team_b_unseen_hero_count": float(team_b.unseen_count),
-        "hero_history_sample_total": float(team_a.sample_total + team_b.sample_total),
+def _legacy_history_features(team_a, team_b):
+    matchup = team_a["matchups"]
+    features = {
+        "cross_team_matchup_mean_win_rate": matchup["mean_win_rate"],
+        "cross_team_matchup_min_win_rate": 0.5 if matchup["min_win_rate"] is None else matchup["min_win_rate"],
+        "cross_team_matchup_max_win_rate": 0.5 if matchup["max_win_rate"] is None else matchup["max_win_rate"],
+        "cross_team_matchup_sample_total": float(matchup["sample_count"]),
+        "unseen_cross_team_matchup_count": float(matchup["unknown_count"]),
+        "hero_history_sample_total": float(team_a["heroes"]["sample_count"] + team_b["heroes"]["sample_count"]),
+        "synergy_sample_total": float(team_a["allied_pairs"]["sample_count"] + team_b["allied_pairs"]["sample_count"]),
     }
-
-
-def _synergy_features(
-    *,
-    team_a_picks: Sequence[str],
-    team_b_picks: Sequence[str],
-    synergy_stats: Mapping[tuple[str, str], tuple[int, int]],
-) -> dict[str, float]:
-    team_a = _pair_rate_summary(_hero_pairs(team_a_picks), synergy_stats)
-    team_b = _pair_rate_summary(_hero_pairs(team_b_picks), synergy_stats)
-    return {
-        "team_a_synergy_mean_win_rate": team_a.mean_rate,
-        "team_b_synergy_mean_win_rate": team_b.mean_rate,
-        "team_a_unseen_synergy_pair_count": float(team_a.unseen_count),
-        "team_b_unseen_synergy_pair_count": float(team_b.unseen_count),
-        "synergy_sample_total": float(team_a.sample_total + team_b.sample_total),
-    }
-
-
-def _matchup_features(
-    *,
-    team_a_picks: Sequence[str],
-    team_b_picks: Sequence[str],
-    matchup_stats: Mapping[tuple[str, str], tuple[int, int]],
-) -> dict[str, float]:
-    pairs = tuple((hero_a, hero_b) for hero_a in team_a_picks for hero_b in team_b_picks)
-    summary = _pair_rate_summary(pairs, matchup_stats)
-    rates = [
-        _rate(matchup_stats[pair])
-        for pair in pairs
-        if pair in matchup_stats and matchup_stats[pair][1] > 0
-    ]
-    return {
-        "cross_team_matchup_mean_win_rate": summary.mean_rate,
-        "cross_team_matchup_min_win_rate": min(rates) if rates else 0.5,
-        "cross_team_matchup_max_win_rate": max(rates) if rates else 0.5,
-        "cross_team_matchup_sample_total": float(summary.sample_total),
-        "unseen_cross_team_matchup_count": float(summary.unseen_count),
-    }
-
-
-def _familiarity_features(
-    *,
-    game: HistoricalDotaGame,
-    team_a_picks: Sequence[str],
-    team_b_picks: Sequence[str],
-    familiarity_stats: Mapping[tuple[str, str], int],
-) -> dict[str, float]:
-    team_a = _team_familiarity(
-        game.source,
-        game.team_a_source_id,
-        team_a_picks,
-        familiarity_stats,
-    )
-    team_b = _team_familiarity(
-        game.source,
-        game.team_b_source_id,
-        team_b_picks,
-        familiarity_stats,
-    )
-    return {
-        "team_a_hero_familiarity_mean_matches": team_a[0],
-        "team_b_hero_familiarity_mean_matches": team_b[0],
-        "team_a_hero_familiarity_unavailable": team_a[1],
-        "team_b_hero_familiarity_unavailable": team_b[1],
-    }
-
-
-@dataclass(frozen=True)
-class _Summary:
-    mean_rate: float
-    sample_total: int
-    unseen_count: int
-
-
-def _rate_summary(
-    heroes: Sequence[str],
-    stats: Mapping[str, tuple[int, int]],
-) -> _Summary:
-    rates: list[float] = []
-    sample_total = 0
-    unseen = 0
-    for hero in heroes:
-        value = stats.get(hero)
-        if value is None or value[1] == 0:
-            rates.append(0.5)
-            unseen += 1
-        else:
-            rates.append(_rate(value))
-            sample_total += value[1]
-    return _Summary(
-        mean_rate=sum(rates) / len(rates) if rates else 0.5,
-        sample_total=sample_total,
-        unseen_count=unseen,
-    )
-
-
-def _pair_rate_summary(
-    pairs: Sequence[tuple[str, str]],
-    stats: Mapping[tuple[str, str], tuple[int, int]],
-) -> _Summary:
-    rates: list[float] = []
-    sample_total = 0
-    unseen = 0
-    for pair in pairs:
-        value = stats.get(pair)
-        if value is None or value[1] == 0:
-            rates.append(0.5)
-            unseen += 1
-        else:
-            rates.append(_rate(value))
-            sample_total += value[1]
-    return _Summary(
-        mean_rate=sum(rates) / len(rates) if rates else 0.5,
-        sample_total=sample_total,
-        unseen_count=unseen,
-    )
-
-
-def _team_familiarity(
-    source: str,
-    source_team_id: str | None,
-    heroes: Sequence[str],
-    stats: Mapping[tuple[str, str], int],
-) -> tuple[float, float]:
-    if source_team_id is None:
-        return 0.0, 1.0
-    team_key = f"{source}:team:{source_team_id}"
-    counts = [stats.get((team_key, hero), 0) for hero in heroes]
-    return (sum(counts) / len(counts) if counts else 0.0), 0.0
-
-
-def _hero_pairs(heroes: Sequence[str]) -> tuple[tuple[str, str], ...]:
-    return tuple(
-        (hero_a, hero_b) if hero_a <= hero_b else (hero_b, hero_a)
-        for hero_a, hero_b in combinations(heroes, 2)
-    )
-
-
-def _add_matchup_result(
-    stats: dict[tuple[str, str], tuple[int, int]],
-    hero: str,
-    opponent_hero: str,
-    won: bool,
-) -> None:
-    key = (hero, opponent_hero)
-    wins, count = stats.get(key, (0, 0))
-    stats[key] = (wins + int(won), count + 1)
-
-
-def _rate(value: tuple[int, int]) -> float:
-    wins, count = value
-    return wins / count if count else 0.5
+    for side, stats in (("team_a", team_a), ("team_b", team_b)):
+        familiarity = stats["team_hero_familiarity"]
+        features.update({
+            f"{side}_hero_prior_win_rate_mean": stats["heroes"]["mean_win_rate"],
+            f"{side}_unseen_hero_count": float(stats["heroes"]["unknown_count"]),
+            f"{side}_synergy_mean_win_rate": stats["allied_pairs"]["mean_win_rate"],
+            f"{side}_unseen_synergy_pair_count": float(stats["allied_pairs"]["unknown_count"]),
+            f"{side}_hero_familiarity_mean_matches": familiarity["mean_matches"] if familiarity is not None else 0.0,
+            f"{side}_hero_familiarity_unavailable": float(familiarity is None),
+        })
+    return features
 
 
 def _hero_identity(source: str, hero_id: int) -> str:
