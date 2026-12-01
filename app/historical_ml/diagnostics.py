@@ -39,7 +39,7 @@ from app.history import (
 from app.tournaments import CompetitiveStage
 
 if TYPE_CHECKING:
-    from app.storage import SQLiteRepository
+    from app.storage.repositories import SQLiteRepository
 
 
 CATBOOST_RANDOM_SEED = 42

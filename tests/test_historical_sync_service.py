@@ -2,7 +2,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from app.history import HistoricalCollectionResult, sync_historical_matches
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.history_test_helpers import make_historical_match
 
 

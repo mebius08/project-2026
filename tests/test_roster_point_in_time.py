@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from app.history import RosterCoach
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.roster_test_helpers import (
     make_organization,
     make_player,

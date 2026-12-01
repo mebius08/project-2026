@@ -1,17 +1,22 @@
-"""Minimal PostgreSQL storage for historical match API records."""
+"""PostgreSQL storage for historical match records and telemetry reads."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
+from dataclasses import fields
+from enum import Enum
 import os
 from pathlib import Path
 from typing import Any
 
 import psycopg
+from psycopg import sql
 from psycopg.rows import dict_row
 
 from app.history.domain import HistoricalMatch
 from app.tournaments import CompetitiveStage, TournamentRound
 
 
+COLUMNS = tuple(field.name for field in fields(HistoricalMatch))
 CONNECTION_ENV = {
     "host": "POSTGRES_HOST",
     "port": "POSTGRES_PORT",
@@ -26,6 +31,61 @@ def postgres_connection_options_from_env() -> dict[str, str]:
     if missing:
         raise ValueError("Missing PostgreSQL settings: " + ", ".join(missing))
     return {key: os.environ[name] for key, name in CONNECTION_ENV.items()}
+
+
+def validate_matches(matches: Sequence[HistoricalMatch]) -> None:
+    ids, identities = set(), set()
+    for match in matches:
+        identity = (match.source, match.source_match_id)
+        if match.id in ids or identity in identities:
+            raise ValueError("Duplicate match id or source identity in historical match batch.")
+        ids.add(match.id)
+        identities.add(identity)
+        if match.winner_side not in (None, "team_a", "team_b"):
+            raise ValueError("Incompatible HistoricalMatch field: winner_side.")
+        for name in ("started_at", "ended_at", "ingested_at"):
+            value = getattr(match, name)
+            if value is not None and value.utcoffset() is None:
+                raise ValueError(f"HistoricalMatch field {name} needs a timezone.")
+        if match.best_of is not None and not -(2**31) <= match.best_of < 2**31:
+            raise ValueError(
+                "HistoricalMatch field best_of exceeds PostgreSQL INTEGER."
+            )
+        if any(
+            isinstance(getattr(match, name), str) and "\x00" in getattr(match, name)
+            for name in COLUMNS
+        ):
+            raise ValueError(
+                "HistoricalMatch text contains a PostgreSQL-incompatible NUL."
+            )
+
+
+def apply_matches(matches: Sequence[HistoricalMatch], *, connection=None) -> int:
+    """Use the caller's transaction when a connection is supplied."""
+    if not matches:
+        return 0
+    query = sql.SQL(
+        "INSERT INTO historical_matches ({}) VALUES ({}) "
+        "ON CONFLICT (source, source_match_id) DO NOTHING"
+    ).format(
+        sql.SQL(", ").join(sql.Identifier(name) for name in COLUMNS),
+        sql.SQL(", ").join(sql.Placeholder() for _ in COLUMNS),
+    )
+    rows = [
+        tuple(
+            value.value if isinstance(value, Enum) else value
+            for value in (getattr(match, name) for name in COLUMNS)
+        )
+        for match in matches
+    ]
+    context = nullcontext(connection) if connection is not None else psycopg.connect(
+        **postgres_connection_options_from_env(), connect_timeout=5
+    )
+    with context as connection:
+        with connection.cursor() as cursor:
+            cursor.executemany(query, rows)
+            inserted = cursor.rowcount
+    return inserted
 
 
 def _match_from_row(row: Mapping[str, Any]) -> HistoricalMatch:

@@ -4,7 +4,7 @@ import numpy as np
 
 from app.historical_ml import HISTORICAL_ML_FEATURE_NAMES, build_historical_ml_dataset
 from app.history import build_labeled_historical_feature_row
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.history_test_helpers import make_historical_match
 
 

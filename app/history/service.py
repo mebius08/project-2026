@@ -9,7 +9,7 @@ from app.history.pandascore import HistoricalCollectionResult
 from app.tournaments import CompetitiveStage
 
 if TYPE_CHECKING:
-    from app.storage import SQLiteRepository
+    from app.storage.repositories import SQLiteRepository
 
 
 @dataclass(frozen=True)

@@ -8,8 +8,6 @@ import sys
 import time
 from typing import TYPE_CHECKING, Any, TextIO, cast
 
-from app.storage import SQLiteRepository
-
 if TYPE_CHECKING:
     from app.replay_fetcher import LeagueDiscoveryProgress, ReplayDownloadProgress
 
@@ -1084,6 +1082,8 @@ def _sync_history_command(args: Namespace) -> int:
         print("--since must be before or equal to --until.")
         return 1
 
+    from app.storage.repositories import SQLiteRepository
+
     repository = SQLiteRepository(args.db)
     collector = history.PandaScoreHistoricalMatchCollector(timeout=args.timeout)
     try:
@@ -1134,6 +1134,8 @@ def _sync_drafts_command(args: Namespace) -> int:
     if args.since > args.until:
         print("--since must be before or equal to --until.")
         return 1
+
+    from app.storage.repositories import SQLiteRepository
 
     repository = SQLiteRepository(args.db)
     collector = draft_history.OpenDotaDraftCollector(timeout=args.timeout)
@@ -1188,6 +1190,8 @@ def _sync_rosters_command(args: Namespace) -> int:
         print(f"Unsupported provider: {args.provider}")
         return 1
 
+    from app.storage.repositories import SQLiteRepository
+
     repository = SQLiteRepository(args.db)
     collector = history.PandaScoreRosterCollector(timeout=args.timeout)
     try:
@@ -1236,6 +1240,8 @@ def _history_status_command(args: Namespace) -> int:
         _print_empty_history_status()
         return 0
 
+    from app.storage.repositories import SQLiteRepository
+
     repository = SQLiteRepository(db_path)
     status = history.build_historical_status(repository)
 
@@ -1279,6 +1285,8 @@ def _draft_history_status_command(args: Namespace) -> int:
     if not _sqlite_table_exists(db_path, "historical_dota_games"):
         _print_empty_draft_history_status()
         return 0
+
+    from app.storage.repositories import SQLiteRepository
 
     repository = SQLiteRepository(db_path)
     status = draft_history.build_draft_history_status(
@@ -1338,6 +1346,8 @@ def _roster_status_command(args: Namespace) -> int:
         _print_empty_roster_status()
         return 0
 
+    from app.storage.repositories import SQLiteRepository
+
     repository = SQLiteRepository(db_path)
     status = history.build_roster_history_status(repository)
 
@@ -1385,6 +1395,8 @@ def _lineage_status_command(args: Namespace) -> int:
         _print_empty_lineage_status()
         return 0
 
+    from app.storage.repositories import SQLiteRepository
+
     repository = SQLiteRepository(db_path)
     status = history.build_roster_lineage_status(repository, as_of=as_of)
     _print_lineage_status(status)
@@ -1414,6 +1426,8 @@ def _feature_status_command(args: Namespace) -> int:
     if not _sqlite_table_exists(db_path, "historical_matches"):
         _print_empty_feature_status(policy)
         return 0
+
+    from app.storage.repositories import SQLiteRepository
 
     repository = SQLiteRepository(db_path)
     status = history.build_historical_feature_status(
@@ -1613,7 +1627,7 @@ def _print_lineage_status(status: object) -> None:
 def _sqlite_table_exists(db_path: Path, table_name: str) -> bool:
     from contextlib import closing
 
-    from app.storage import get_connection
+    from app.storage.database import get_connection
 
     with closing(get_connection(db_path)) as connection:
         row = connection.execute(
@@ -1630,6 +1644,8 @@ def _sqlite_table_exists(db_path: Path, table_name: str) -> bool:
 
 def _export_history_command(args: Namespace) -> int:
     from app.data_io import export_history_to_csv
+
+    from app.storage.repositories import SQLiteRepository
 
     repository = SQLiteRepository(args.db)
     result = export_history_to_csv(repository, args.out)
@@ -1956,6 +1972,8 @@ def _train_historical_ml_command(args: Namespace) -> int:
     from app.history import DEFAULT_HISTORICAL_COMPETITION_SCOPE
     from app.historical_ml import train_historical_model_from_repository
 
+    from app.storage.repositories import SQLiteRepository
+
     repository = SQLiteRepository(db_path)
     result = train_historical_model_from_repository(
         repository,
@@ -2006,6 +2024,8 @@ def _historical_ml_status_command(args: Namespace) -> int:
         return 0
 
     from app.historical_ml import build_historical_ml_status
+
+    from app.storage.repositories import SQLiteRepository
 
     repository = SQLiteRepository(db_path)
     status = build_historical_ml_status(
@@ -2088,6 +2108,8 @@ def _evaluate_historical_ml_command(args: Namespace) -> int:
         evaluate_historical_model_from_repository,
     )
 
+    from app.storage.repositories import SQLiteRepository
+
     repository = SQLiteRepository(db_path)
     try:
         result = evaluate_historical_model_from_repository(
@@ -2130,6 +2152,8 @@ def _diagnose_historical_ml_command(args: Namespace) -> int:
         diagnose_historical_ml_from_repository,
         rank_catboost_candidates,
     )
+
+    from app.storage.repositories import SQLiteRepository
 
     repository = SQLiteRepository(db_path)
     result = diagnose_historical_ml_from_repository(
@@ -2231,6 +2255,8 @@ def _draft_ml_status_command(args: Namespace) -> int:
 
     from app.draft_ml import build_draft_ml_status
 
+    from app.storage.repositories import SQLiteRepository
+
     repository = SQLiteRepository(db_path)
     status = build_draft_ml_status(repository, model_path=args.model_path)
     print(f"Prediction mode: {status.prediction_mode}")
@@ -2263,6 +2289,8 @@ def _train_draft_ml_command(args: Namespace) -> int:
 
     from app.draft_ml import train_draft_model_from_repository
     from app.draft_ml.model import DraftModelCompatibilityError
+
+    from app.storage.repositories import SQLiteRepository
 
     repository = SQLiteRepository(db_path)
     try:
@@ -2311,6 +2339,8 @@ def _evaluate_draft_ml_command(args: Namespace) -> int:
         DraftModelCompatibilityError,
         evaluate_draft_model_from_repository,
     )
+
+    from app.storage.repositories import SQLiteRepository
 
     repository = SQLiteRepository(db_path)
     try:

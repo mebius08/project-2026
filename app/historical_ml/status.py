@@ -34,7 +34,7 @@ from app.history import (
 )
 
 if TYPE_CHECKING:
-    from app.storage import SQLiteRepository
+    from app.storage.repositories import SQLiteRepository
 
 
 @dataclass(frozen=True)

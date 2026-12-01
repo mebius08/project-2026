@@ -1,5 +1,7 @@
 from datetime import datetime, timezone
 import json
+import subprocess
+import sys
 from unittest.mock import MagicMock
 
 import psycopg
@@ -22,6 +24,23 @@ FACTS = (
 def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def test_replay_entry_points_do_not_load_sqlite_storage():
+    subprocess.run(
+        [sys.executable, "-B", "-c", """
+import sys
+import app.cli
+import tools.import_compact_matches
+import tools.import_replay_batch
+
+for name in (
+    "app.storage.database", "app.storage.repositories", "tools.import_historical_matches",
+):
+    assert name not in sys.modules, name
+"""],
+        check=True,
+    )
 
 
 @pytest.fixture

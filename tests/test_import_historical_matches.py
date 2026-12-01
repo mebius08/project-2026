@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import psycopg
 import pytest
 
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from app.storage.postgres import CONNECTION_ENV
 from tests.history_test_helpers import make_historical_match
 from tools import import_historical_matches as importer

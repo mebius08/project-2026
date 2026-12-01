@@ -11,7 +11,7 @@ import sys
 import psycopg
 
 from app.history.domain import HistoricalMatch
-from tools.import_historical_matches import apply_matches, validate_matches
+from app.storage.postgres import apply_matches, validate_matches
 
 
 ROOT = Path(__file__).resolve().parents[1]

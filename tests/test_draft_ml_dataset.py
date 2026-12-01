@@ -8,7 +8,7 @@ from app.draft_history import (
     historical_dota_game_id,
 )
 from app.draft_ml import build_draft_map_dataset
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 
 
 def test_post_draft_row_contains_target_picks_but_not_winner(tmp_path: Path) -> None:

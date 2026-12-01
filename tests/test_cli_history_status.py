@@ -4,7 +4,7 @@ import sqlite3
 import pytest
 
 from app import cli
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from app.tournaments import CompetitiveStage, TournamentRound
 from tests.history_test_helpers import make_historical_match
 

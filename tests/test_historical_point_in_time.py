@@ -2,7 +2,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.history import get_team_history_before, list_training_matches_before
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.history_test_helpers import make_historical_match
 
 

@@ -17,7 +17,7 @@ from app.draft_history import (
 )
 
 if TYPE_CHECKING:
-    from app.storage import SQLiteRepository
+    from app.storage.repositories import SQLiteRepository
 
 
 DRAFT_FEATURE_SCHEMA_VERSION = 1

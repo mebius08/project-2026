@@ -11,7 +11,7 @@ from app.history import HistoricalMatch
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
-    from app.storage import SQLiteRepository
+    from app.storage.repositories import SQLiteRepository
 
 
 HISTORY_COLUMNS = [

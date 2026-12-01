@@ -5,7 +5,7 @@ import pytest
 
 from app import cli
 import app.history
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.roster_test_helpers import make_roster_snapshot
 
 

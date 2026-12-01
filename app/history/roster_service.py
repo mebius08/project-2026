@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Protocol
 from app.history.rosters import RosterSnapshot
 
 if TYPE_CHECKING:
-    from app.storage import SQLiteRepository
+    from app.storage.repositories import SQLiteRepository
 
 
 @dataclass(frozen=True)

@@ -9,7 +9,7 @@ from app.draft_ml.model import DEFAULT_DRAFT_MODEL_PATH, load_draft_model
 from app.historical_ml.evaluation import HistoricalModelMetrics, evaluate_probabilities
 
 if TYPE_CHECKING:
-    from app.storage import SQLiteRepository
+    from app.storage.repositories import SQLiteRepository
 
 
 @dataclass(frozen=True)

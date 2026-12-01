@@ -19,9 +19,13 @@ from psycopg import sql
 
 from app.history.domain import HistoricalMatch
 from app.replay_pov_features import build_pov_feature_rows
-from app.storage.postgres import postgres_connection_options_from_env
+from app.storage.postgres import (
+    COLUMNS as MATCH_COLUMNS,
+    apply_matches,
+    postgres_connection_options_from_env,
+    validate_matches,
+)
 from tools import import_compact_economy as economy
-from tools import import_historical_matches as matches
 from tools import import_pov_features as pov
 from tools.ingest_target_replays import GOLD_LIMITATION, save, sha256
 
@@ -30,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "tools/replay_probe/output"
 MANIFESTS = (OUTPUT / "new-replay-batch-20261026/manifest.json",
              OUTPUT / "target-replays/manifest.json")
-TABLES = (("historical_matches", matches.COLUMNS),
+TABLES = (("historical_matches", MATCH_COLUMNS),
           ("historical_match_economy_snapshots", economy.COLUMNS),
           ("historical_match_pov_snapshots", pov.COLUMNS))
 KEYS = ({"source", "source_match_id"},
@@ -131,7 +135,7 @@ def build_match(compact, metadata, entry, observed_at):
         series_source_id=str(series) if type(series) is int and series > 0 else None,
         status="completed", ingested_at=observed_at,
     )
-    matches.validate_matches([result])
+    validate_matches([result])
     return result
 
 
@@ -252,7 +256,7 @@ def apply_bundle(connection, bundle):
     with connection.transaction():
         check_bundle(connection, bundle)
         inserted = dict(
-            historical_matches=matches.apply_matches([bundle.match], connection=connection),
+            historical_matches=apply_matches([bundle.match], connection=connection),
             historical_match_economy_snapshots=economy.apply_snapshots(bundle.economy, connection=connection),
             historical_match_pov_snapshots=pov.apply_rows(bundle.pov, connection=connection),
         )

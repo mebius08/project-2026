@@ -3,7 +3,8 @@ from pathlib import Path
 import pytest
 
 from app import cli
-from app.storage import SQLiteRepository, init_db
+from app.storage.database import init_db
+from app.storage.repositories import SQLiteRepository
 from tests.history_test_helpers import make_historical_match
 
 

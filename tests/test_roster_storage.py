@@ -6,7 +6,8 @@ import sqlite3
 import pytest
 
 from app.history import RosterCoach
-from app.storage import SQLiteRepository, get_connection
+from app.storage.database import get_connection
+from app.storage.repositories import SQLiteRepository
 from tests.roster_test_helpers import (
     make_organization,
     make_player,

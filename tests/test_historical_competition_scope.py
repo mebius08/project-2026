@@ -13,7 +13,7 @@ from app.history import (
     is_historical_match_scope_eligible_target,
     normalize_competition_metadata_text,
 )
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.history_test_helpers import make_historical_match
 
 

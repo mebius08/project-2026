@@ -18,7 +18,8 @@ from app.draft_history import (
     map_opendota_match_detail,
     opendota,
 )
-from app.storage import SQLiteRepository, get_connection
+from app.storage.database import get_connection
+from app.storage.repositories import SQLiteRepository
 
 
 def test_draft_tables_are_created(tmp_path: Path) -> None:

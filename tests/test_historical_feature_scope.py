@@ -12,7 +12,7 @@ from app.history import (
     build_historical_match_features,
     calculate_recency_weight,
 )
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.history_test_helpers import make_historical_match
 from tests.roster_test_helpers import (
     make_organization,

@@ -2,7 +2,8 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-from app.storage import SQLiteRepository, get_connection
+from app.storage.database import get_connection
+from app.storage.repositories import SQLiteRepository
 from app.tournaments import CompetitiveStage, TournamentRound
 from tests.history_test_helpers import make_historical_match
 

@@ -6,7 +6,7 @@ import pytest
 from app import cli
 import app.history
 from app.history import HistoricalCollectionResult
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.history_test_helpers import make_historical_match
 
 

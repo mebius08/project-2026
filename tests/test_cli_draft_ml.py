@@ -10,7 +10,7 @@ from app.historical_ml import (
     ModelDiagnostics,
 )
 from app.historical_ml.evaluation import HistoricalModelMetrics
-from app.storage import init_db
+from app.storage.database import init_db
 
 
 def test_cli_help_includes_draft_and_diagnostic_commands(

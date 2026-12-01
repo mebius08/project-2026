@@ -41,7 +41,7 @@ from app.historical_ml.evaluation import HistoricalModelMetrics, evaluate_probab
 from app.history import DEFAULT_HISTORICAL_COMPETITION_SCOPE
 
 if TYPE_CHECKING:
-    from app.storage import SQLiteRepository
+    from app.storage.repositories import SQLiteRepository
 
 
 @dataclass(frozen=True)

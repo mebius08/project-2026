@@ -2,7 +2,7 @@ from datetime import datetime
 from pathlib import Path
 
 from app.history import RosterCollectionResult, sync_roster_history
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.history_test_helpers import make_historical_match
 from tests.roster_test_helpers import make_roster_snapshot
 

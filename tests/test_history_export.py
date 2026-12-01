@@ -5,7 +5,7 @@ import pytest
 
 from app import cli
 from app.data_io import HISTORY_COLUMNS, export_history_to_csv
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.history_test_helpers import make_historical_match
 
 

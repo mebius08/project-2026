@@ -7,7 +7,7 @@ from app.history import (
     RosterPredecessorResolutionState,
     build_roster_lineage_graph,
 )
-from app.storage import SQLiteRepository
+from app.storage.repositories import SQLiteRepository
 from tests.history_test_helpers import make_historical_match
 from tests.roster_test_helpers import (
     make_coach,
