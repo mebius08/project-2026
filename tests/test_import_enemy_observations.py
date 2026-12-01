@@ -1,14 +1,12 @@
-from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
 import csv
 import json
-import sqlite3
 
 import psycopg
 import pytest
 
-from tests.test_import_hero_snapshots import Cursor as HeroCursor, Database
+from tests.history_test_helpers import load_postgres_schema, seed_match_parents
 from tests.test_import_replay_batch import sources as sources
 from tools import import_enemy_observations as cli
 from tools import import_hero_snapshots as heroes
@@ -160,75 +158,59 @@ def test_header_future_fields_hash_and_manifest_roles(inputs, tmp_path):
         cli.discover((b,))
 
 
-class Cursor(HeroCursor):
-    def fetchall(self):
-        if self.result is not None:
-            return self.result
-        cols = [d[0] for d in self.raw.description]
-        numeric = {'actual_game_time_seconds', 'current_x', 'current_y',
-                   'last_seen_x', 'last_seen_y', 'last_seen_game_time_seconds', 'last_seen_age_seconds'}
-        # Existing Team POV time uses DOUBLE, while the spatial clock uses TEXT
-        # as a test double for NUMERIC; keep only actual NUMERIC columns Decimal.
-        return [tuple(Decimal(v) if c in numeric and isinstance(v, str) else v
-                      for c, v in zip(cols, row, strict=True)) for row in self.raw.fetchall()]
-
-
 @pytest.fixture
-def database(monkeypatch):
-    with sqlite3.connect(':memory:', isolation_level=None) as raw:
-        raw.execute('PRAGMA foreign_keys=ON')
-        raw.executescript((cli.SCHEMA.parent / 'postgres_schema.sql').read_text())
-        raw.executescript((cli.SCHEMA.parent / 'postgres_pov_schema.sql').read_text())
-        raw.execute('CREATE TABLE historical_match_spatial_frames (source TEXT,source_match_id TEXT,actual_game_time_seconds TEXT,replay_tick BIGINT,replay_sha256 TEXT)')
-        raw.execute('CREATE TABLE historical_match_hero_snapshots (source TEXT,source_match_id TEXT,player_slot INTEGER,team TEXT,hero_id INTEGER)')
-        for table in ('historical_match_economy_snapshots','historical_match_death_predictions',
-                      'opendota_pro_matches','historical_match_hero_items','historical_match_spatial_heroes'):
-            raw.execute(f'CREATE TABLE {table} (sentinel TEXT)')
-            raw.execute(f"INSERT INTO {table} VALUES ('GLOBAL_CANARY_9999')")
-        db = Database(raw)
-        @contextmanager
-        def cursor():
-            cr = raw.cursor()
-            try:
-                yield Cursor(db, cr)
-            finally:
-                cr.close()
-        monkeypatch.setattr(db, 'cursor', cursor)
-        execute = db.execute
-        def exact_schema(text):
-            # Preserve NUMERIC literals as TEXT only in this SQLite double;
-            # numeric CHECK comparisons must not use lexical TEXT order.
-            for expr in ('actual_game_time_seconds >= 0', 'last_seen_game_time_seconds >= 0',
-                         'last_seen_age_seconds >= 0', 'last_seen_age_seconds = 0',
-                         'last_seen_game_time_seconds <= actual_game_time_seconds'):
-                parts = expr.split()
-                parts[0] = f'CAST({parts[0]} AS REAL)'
-                if parts[-1] == 'actual_game_time_seconds':
-                    parts[-1] = 'CAST(actual_game_time_seconds AS REAL)'
-                text = text.replace(expr, ' '.join(parts))
-            execute(text.replace(' NUMERIC,', ' TEXT,'))
-        monkeypatch.setattr(db, 'execute', exact_schema)
-        yield db
+def database(postgres_db):
+    load_postgres_schema(postgres_db, "postgres_pov_schema.sql", "postgres_spatial_schema.sql",
+                         "postgres_heroes_schema.sql", "postgres_pro_matches_schema.sql")
+    postgres_db.execute("INSERT INTO opendota_pro_matches (match_id, raw_metadata) VALUES (999, '{}')")
+    return postgres_db
 
 
 def seed(db, data):
     mid = str(data.match_id)
-    db.raw.execute("INSERT INTO historical_matches (id,source,source_match_id,started_at,team_a_name,team_b_name) VALUES (?,?,?,'2026-01-01','R','D')", (f'replay_clarity:{mid}', cli.SOURCE, mid))
+    seed_match_parents(db, cli.SOURCE, [mid])
     for (tick, team), (at, visible, positioned, hidden) in data.frames.items():
-        db.raw.execute('INSERT INTO historical_match_pov_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
-            (cli.SOURCE,mid,data.replay_sha256,float(at),tick,team,visible,positioned,hidden,
-             None,None,'INSUFFICIENT_OWN_POSITIONS','NO_OWN_POSITION'))
-    for at, tick in {(v[0],tick) for (tick,_),v in data.frames.items()}:
-        db.raw.execute('INSERT INTO historical_match_spatial_frames VALUES (?,?,?,?,?)',
-                       (cli.SOURCE,mid,str(at),tick,data.replay_sha256))
-    for slot, team, hero in data.roster:
-        db.raw.execute('INSERT INTO historical_match_hero_snapshots VALUES (?,?,?,?,?)',
-                       (cli.SOURCE,mid,slot,team,hero))
+        db.execute(
+            "INSERT INTO historical_match_pov_snapshots "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,NULL,NULL,'INSUFFICIENT_OWN_POSITIONS','NO_OWN_POSITION')",
+            (cli.SOURCE, mid, data.replay_sha256, float(at), tick, team, visible, positioned, hidden),
+        )
+    frames = sorted({(tick, values[0]) for (tick, _), values in data.frames.items()})
+    for tick, at in frames:
+        db.execute(
+            "INSERT INTO historical_match_spatial_frames "
+            "(source,source_match_id,replay_tick,actual_game_time_seconds,replay_sha256,"
+            "provenance,clock_normalization_status,clock_normalization_method,coordinate_system,coordinate_units) "
+            "VALUES (%s,%s,%s,%s,%s,'HISTORICAL_ORACLE','PROVEN','test','SOURCE2_NATIVE_CELL_GRID','test')",
+            (cli.SOURCE, mid, tick, at, data.replay_sha256),
+        )
+    tick, at = frames[0]
+    db.execute(
+        "INSERT INTO historical_match_spatial_heroes "
+        "(source,source_match_id,replay_tick,player_slot,team,hero_id,life_state,position_status,x,y) "
+        "VALUES (%s,%s,%s,0,'RADIANT',1,0,'OBSERVED',9999,9999)",
+        (cli.SOURCE, mid, tick),
+    )
+    with db.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO historical_match_hero_snapshots "
+            "(source,source_match_id,replay_tick,player_slot,actual_game_time_seconds,replay_sha256,"
+            "provenance,team,hero_id,hero_name,game_state,clock_normalization_status,clock_normalization_method,"
+            "level,kills,deaths,assists,last_hits,denies,net_worth,current_gold,total_xp,"
+            "current_gold_status,inventory_status) "
+            "VALUES (%s,%s,%s,%s,%s,%s,'HISTORICAL_ORACLE',%s,%s,'test',0,'PROVEN','test',"
+            "1,0,0,0,0,0,0,0,0,'COMPONENT_COMPLETENESS_UNVERIFIED','EXPORTED_ENTRIES_ONLY')",
+            [(cli.SOURCE, mid, tick, slot, at, data.replay_sha256, team, hero)
+             for slot, team, hero in data.roster],
+        )
 
 
 def old_rows(db):
-    names = [r[0] for r in db.raw.execute("SELECT name FROM sqlite_master WHERE type='table'") if r[0] != cli.TABLE]
-    return {t: db.raw.execute(f'SELECT * FROM {t}').fetchall() for t in names}
+    names = [name for (name,) in db.execute(
+        "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> %s",
+        (cli.TABLE,),
+    )]
+    return {table: db.execute(f'SELECT * FROM {table}').fetchall() for table in names}
 
 
 def test_bulk_insert_fk_decimal_idempotence_and_preservation(inputs, database, monkeypatch):
@@ -237,20 +219,21 @@ def test_bulk_insert_fk_decimal_idempotence_and_preservation(inputs, database, m
     before = old_rows(database)
     database.execute(cli.SCHEMA.read_text())
     monkeypatch.setattr(heroes, 'PAGE_SIZE', 7)
+    database.events.clear()
     assert cli.apply_match(database, data) == 20
     assert cli.apply_match(database, data) == 0
-    assert len([q for q,_ in database.events if q.startswith('INSERT')]) == 6
+    assert len([q for q in database.events if q.startswith('INSERT')]) == 6
+    assert not any('historical_match_spatial_heroes' in q for q in database.events)
+    assert all('SELECT x' not in q for q in database.events)
     assert before == old_rows(database)
     with database.cursor() as cr:
         cr.execute(f'SELECT actual_game_time_seconds,current_x FROM {cli.TABLE} WHERE replay_tick=1000 AND pov_team=%s AND enemy_player_slot=5', ('RADIANT',))
         assert cr.fetchone() == (Decimal('0.000200000000000000123456789'),Decimal('0.12345678901234567890123456789'))
-    assert not any('historical_match_spatial_heroes' in q for q,_ in database.events)
-    assert all('SELECT x' not in q for q,_ in database.events)
     with pytest.raises(psycopg.IntegrityError), database.transaction():
         with database.cursor() as cr:
             bad = (*data.rows[0][:2],9999,*data.rows[0][3:])
             heroes.insert_pages(cr,cli.TABLE,cli.COLUMNS,cli.KEY,[bad])
-    database.raw.execute(f'UPDATE {cli.TABLE} SET last_seen_x=? WHERE current_x IS NULL AND last_seen_x IS NOT NULL', ('9999',))
+    database.execute(f'UPDATE {cli.TABLE} SET last_seen_x=%s WHERE current_x IS NULL AND last_seen_x IS NOT NULL', (Decimal('9999'),))
     with pytest.raises(ValueError, match='conflict'):
         cli.apply_match(database, data)
 
@@ -265,8 +248,8 @@ def test_late_page_error_rolls_back_current_match_but_preserves_previous(inputs,
     wrong = (*two.rows[-1][:2],9999,*two.rows[-1][3:])
     with pytest.raises(psycopg.IntegrityError):
         cli.apply_match(database,replace(two,rows=[*two.rows[:-1],wrong]))
-    assert database.raw.execute(f'SELECT count(*) FROM {cli.TABLE}').fetchone()[0] == 20
-    assert database.raw.execute(f'SELECT DISTINCT source_match_id FROM {cli.TABLE}').fetchall() == [('1',)]
+    assert database.execute(f'SELECT count(*) FROM {cli.TABLE}').fetchone()[0] == 20
+    assert database.execute(f'SELECT DISTINCT source_match_id FROM {cli.TABLE}').fetchall() == [('1',)]
 
 
 @pytest.mark.parametrize('damage',['clock','aggregate','sha','roster'])
@@ -274,13 +257,13 @@ def test_existing_parent_identity_and_both_time_tick_boundaries(inputs,database,
     data=cli.prepare(inputs()[1])
     seed(database,data)
     if damage == 'clock':
-        database.raw.execute("UPDATE historical_match_spatial_frames SET actual_game_time_seconds='0.000200000000000000123456790' WHERE replay_tick=1000")
+        database.execute("UPDATE historical_match_spatial_frames SET actual_game_time_seconds='0.000200000000000000123456790' WHERE replay_tick=1000")
     elif damage == 'aggregate':
-        database.raw.execute('UPDATE historical_match_pov_snapshots SET replay_tick=replay_tick+1')
+        database.execute('UPDATE historical_match_pov_snapshots SET replay_tick=replay_tick+1')
     elif damage == 'sha':
-        database.raw.execute('UPDATE historical_match_pov_snapshots SET replay_sha256=?',('f'*64,))
+        database.execute('UPDATE historical_match_pov_snapshots SET replay_sha256=%s',('f'*64,))
     else:
-        database.raw.execute('UPDATE historical_match_hero_snapshots SET hero_id=999 WHERE player_slot=0')
+        database.execute('UPDATE historical_match_hero_snapshots SET hero_id=999 WHERE player_slot=0')
     with pytest.raises(ValueError,match='conflict'):
         cli.check_parent(database,data)
 
@@ -294,20 +277,14 @@ def test_read_only_preflight_limit_resume_and_protected_inputs(inputs,database,t
     manifest=tmp_path/'output/manifest.json'
     manifest.write_text(json.dumps(dict(matches=entries)))
     monkeypatch.setattr(cli,'MANIFESTS',(manifest,))
-    monkeypatch.setattr(cli,'postgres_connection_options_from_env',lambda: {})
-    calls=[]
-    def connect(**kwargs):
-        calls.append(kwargs)
-        return database
-    monkeypatch.setattr(cli.psycopg,'connect',connect)
     before=old_rows(database)
     database.events.clear()
     assert cli.main([])==0
-    assert len(calls)==1 and calls[0]['options']=='-c default_transaction_read_only=on'
-    assert all(q.startswith('SELECT') for q,_ in database.events)
-    assert database.raw.execute('SELECT name FROM sqlite_master WHERE name=?',(cli.TABLE,)).fetchone() is None
+    assert len(database.calls)==1 and database.calls[0]['options']=='-c default_transaction_read_only=on'
+    assert all(q.startswith(('SELECT', 'SET TRANSACTION')) for q in database.events)
+    assert database.execute('SELECT to_regclass(%s)', (cli.TABLE,)).fetchone() == (None,)
     assert cli.main(['--apply','--limit','1'])==0
-    assert database.raw.execute(f'SELECT count(*) FROM {cli.TABLE}').fetchone()[0]==20
+    assert database.execute(f'SELECT count(*) FROM {cli.TABLE}').fetchone()[0]==20
     assert cli.main(['--apply','--limit','1'])==0
     assert cli.main(['--apply'])==0
     report=json.loads((tmp_path/'output/postgres-enemy-import/report.json').read_text())

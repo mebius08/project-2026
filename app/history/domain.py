@@ -10,10 +10,6 @@ from app.tournaments import CompetitiveStage, TournamentRound
 WinnerSide = Literal["team_a", "team_b"]
 
 
-def normalize_team_name(value: str) -> str:
-    return " ".join(value.strip().lower().split())
-
-
 @dataclass(frozen=True)
 class HistoricalMatch:
     id: str
@@ -42,38 +38,3 @@ class HistoricalMatch:
     ingested_at: datetime = field(
         default_factory=lambda: datetime.now(timezone.utc)
     )
-
-    @property
-    def is_completed(self) -> bool:
-        return self.status in {"finished", "completed"}
-
-    @property
-    def has_distinct_teams(self) -> bool:
-        return normalize_team_name(self.team_a_name) != normalize_team_name(
-            self.team_b_name
-        )
-
-    @property
-    def has_resolved_binary_winner(self) -> bool:
-        return self.winner_side in ("team_a", "team_b")
-
-    @property
-    def result_available_at(self) -> datetime | None:
-        if not self.is_completed:
-            return None
-        return self.ended_at
-
-    @property
-    def usable_for_match_winner_training(self) -> bool:
-        return (
-            self.has_distinct_teams
-            and self.is_completed
-            and self.ended_at is not None
-            and self.has_resolved_binary_winner
-        )
-
-    def completed_before(self, cutoff: datetime) -> bool:
-        return (
-            self.result_available_at is not None
-            and self.result_available_at < cutoff
-        )

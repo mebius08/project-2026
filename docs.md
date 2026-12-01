@@ -18,7 +18,7 @@ Illustrative response structure; actual values come from the database:
 [
   {
     "id": "history-1",
-    "source": "pandascore",
+    "source": "replay_clarity",
     "source_match_id": "history-1",
     "started_at": "2026-01-01T10:00:00Z",
     "ended_at": "2026-01-01T12:00:00Z",

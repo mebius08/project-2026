@@ -1,9 +1,25 @@
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import TypeVar, cast
 
-from app.history import HistoricalMatch
-from app.history.domain import WinnerSide
+from app.history.domain import HistoricalMatch, WinnerSide
 from app.tournaments import CompetitiveStage, TournamentRound
+
+
+def load_postgres_schema(connection, *names):
+    schema_dir = Path(__file__).resolve().parents[1] / "app" / "storage"
+    for name in names:
+        connection.execute((schema_dir / name).read_text(encoding="utf-8"))
+
+
+def seed_match_parents(connection, source, match_ids):
+    with connection.cursor() as cursor:
+        cursor.executemany(
+            "INSERT INTO historical_matches "
+            "(id, source, source_match_id, started_at, team_a_name, team_b_name) "
+            "VALUES (%s, %s, %s, '2026-01-01', 'RAD', 'DIR')",
+            [(f"{source}:{mid}", source, str(mid)) for mid in match_ids],
+        )
 
 
 T = TypeVar("T")

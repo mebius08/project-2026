@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import subprocess
@@ -34,9 +35,7 @@ import app.cli
 import tools.import_compact_matches
 import tools.import_replay_batch
 
-for name in (
-    "app.storage.database", "app.storage.repositories", "tools.import_historical_matches",
-):
+for name in ("sqlite3", "_sqlite3"):
     assert name not in sys.modules, name
 """],
         check=True,
@@ -127,6 +126,36 @@ def test_four_canonical_headers_and_local_dates_produce_existing_model(inputs):
         assert match.competitive_stage == CompetitiveStage.UNKNOWN
         assert match.normalized_round == TournamentRound.UNKNOWN
     connect.assert_not_called()
+
+
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("best_of", 2**40, "PostgreSQL INTEGER"),
+    ("winner_side", "unknown", "winner_side"),
+    ("started_at", datetime(2026, 1, 1), "timezone"),
+    ("status", "bad\x00text", "NUL"),
+])
+def test_invalid_catalog_values_fail_before_writing(inputs, field, value, message):
+    root, connect = inputs
+    match, *_ = importer.build_matches(root)
+    with pytest.raises(ValueError, match=message):
+        importer.validate_matches([replace(match, **{field: value})])
+    connect.assert_not_called()
+
+
+def test_standalone_writer_preserves_initial_record_and_nulls(inputs, postgres_db, capsys):
+    assert importer.main(["--apply"]) == 0
+    assert "inserted=4, skipped=0" in capsys.readouterr().out
+    before = postgres_db.execute(
+        "SELECT id, ended_at, competitive_stage, normalized_round, ingested_at "
+        "FROM historical_matches ORDER BY id"
+    ).fetchall()
+    assert len(before) == 4 and all(row[1:4] == (None, "unknown", "unknown") for row in before)
+    assert importer.main(["--apply"]) == 0
+    assert "inserted=0, skipped=4" in capsys.readouterr().out
+    assert postgres_db.execute(
+        "SELECT id, ended_at, competitive_stage, normalized_round, ingested_at "
+        "FROM historical_matches ORDER BY id"
+    ).fetchall() == before
 
 
 def test_dry_run_never_calls_writer_or_connects(inputs, monkeypatch, capsys):

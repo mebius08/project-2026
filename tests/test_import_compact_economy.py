@@ -1,8 +1,5 @@
-from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
-from pathlib import Path
-import sqlite3
 from unittest.mock import MagicMock
 
 import psycopg
@@ -10,6 +7,7 @@ import pytest
 
 from app.replay_trajectory import AGGREGATE_FIELDS
 from app.storage.postgres import CONNECTION_ENV
+from tests.history_test_helpers import seed_match_parents
 from tools import import_compact_economy as importer
 
 
@@ -99,63 +97,9 @@ def inputs(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def destination(tmp_path, monkeypatch):
-    """Transactional SQL double with real uniqueness/FK checks; no PostgreSQL server."""
-    path = tmp_path / "destination.sqlite3"
-    with sqlite3.connect(path) as connection:
-        connection.executescript(Path("app/storage/postgres_schema.sql").read_text())
-        connection.executemany(
-            "INSERT INTO historical_matches "
-            "(id, source, source_match_id, started_at, team_a_name, team_b_name) "
-            "VALUES (?, ?, ?, '2026-01-01', 'RAD', 'DIR')",
-            [
-                (f"{importer.SOURCE}:{mid}", importer.SOURCE, str(mid))
-                for mid in importer.COMPACTS
-            ],
-        )
-    for name in CONNECTION_ENV.values():
-        monkeypatch.setenv(name, "test-setting")
-
-    class Cursor:
-        def __init__(self, raw):
-            self.raw = raw
-
-        def execute(self, query, parameters=()):
-            text = query if isinstance(query, str) else query.as_string()
-            self.raw.execute(text.replace("%s", "?"), parameters)
-
-        def executemany(self, query, parameters):
-            try:
-                self.raw.executemany(query.as_string().replace("%s", "?"), parameters)
-            except sqlite3.IntegrityError as exc:
-                raise psycopg.IntegrityError("snapshot constraint failed") from exc
-
-        @property
-        def rowcount(self):
-            return self.raw.rowcount
-
-        def fetchall(self):
-            return self.raw.fetchall()
-
-    class Connection:
-        def __init__(self, raw):
-            self.raw = raw
-
-        @contextmanager
-        def cursor(self):
-            with closing(self.raw.cursor()) as cursor:
-                yield Cursor(cursor)
-
-    @contextmanager
-    def connect(**kwargs):
-        with closing(sqlite3.connect(path)) as connection:
-            connection.execute("PRAGMA foreign_keys = ON")
-            with connection:
-                connection.execute("BEGIN")
-                yield Connection(connection)
-
-    monkeypatch.setattr(psycopg, "connect", connect)
-    return path
+def destination(postgres_db):
+    seed_match_parents(postgres_db, importer.SOURCE, importer.COMPACTS)
+    return postgres_db
 
 
 def test_dry_run_preserves_actual_callback_time_ticks_and_economy(
@@ -198,42 +142,39 @@ def test_repeated_apply_is_idempotent_and_preserves_both_team_values(
     assert "inserted=8, skipped=0" in capsys.readouterr().out
     assert importer.main(["--apply"]) == 0
     assert "inserted=0, skipped=8" in capsys.readouterr().out
-    with sqlite3.connect(destination) as connection:
-        stored = connection.execute(
-            "SELECT "
-            + ", ".join(importer.COLUMNS)
-            + " FROM historical_match_economy_snapshots"
-        ).fetchall()
-        assert set(stored) == {
-            tuple(row[name] for name in importer.COLUMNS) for row in rows
-        }
-        assert (
-            connection.execute("SELECT COUNT(*) FROM historical_matches").fetchone()[0]
-            == 4
-        )
+    stored = destination.execute(
+        "SELECT "
+        + ", ".join(importer.COLUMNS)
+        + " FROM historical_match_economy_snapshots"
+    ).fetchall()
+    assert set(stored) == {
+        tuple(row[name] for name in importer.COLUMNS) for row in rows
+    }
+    assert (
+        destination.execute("SELECT COUNT(*) FROM historical_matches").fetchone()[0]
+        == 4
+    )
 
 
 def test_missing_catalog_parent_rolls_back_whole_batch_and_table(
     inputs, destination, capsys
 ):
-    with sqlite3.connect(destination) as connection:
-        connection.execute(
-            "DELETE FROM historical_matches WHERE source_match_id = ?",
-            (str(next(reversed(importer.COMPACTS))),),
-        )
+    destination.execute(
+        "DELETE FROM historical_matches WHERE source_match_id = %s",
+        (str(next(reversed(importer.COMPACTS))),),
+    )
     assert importer.main(["--apply"]) == 1
-    assert "snapshot constraint failed" in capsys.readouterr().err
-    with sqlite3.connect(destination) as connection:
-        assert (
-            connection.execute(
-                "SELECT name FROM sqlite_master WHERE name='historical_match_economy_snapshots'"
-            ).fetchall()
-            == []
-        )
-        assert (
-            connection.execute("SELECT COUNT(*) FROM historical_matches").fetchone()[0]
-            == 3
-        )
+    assert "foreign key constraint" in capsys.readouterr().err
+    assert (
+        destination.execute(
+            "SELECT to_regclass('historical_match_economy_snapshots')"
+        ).fetchone()
+        == (None,)
+    )
+    assert (
+        destination.execute("SELECT COUNT(*) FROM historical_matches").fetchone()[0]
+        == 3
+    )
 
 
 @pytest.mark.parametrize(
@@ -250,27 +191,25 @@ def test_conflicting_existing_data_is_not_overwritten_and_new_rows_roll_back(
     assert importer.main(["--apply"]) == 0
     capsys.readouterr()
     mid = str(next(iter(importer.COMPACTS)))
-    with sqlite3.connect(destination) as connection:
-        connection.execute(
-            f"UPDATE historical_match_economy_snapshots SET {field} = ? WHERE source_match_id = ? AND replay_tick = 1000",
-            (value, mid),
-        )
-        connection.execute(
-            "DELETE FROM historical_match_economy_snapshots WHERE source_match_id = ? AND replay_tick = 2800",
-            (mid,),
-        )
-        before = connection.execute(
-            "SELECT * FROM historical_match_economy_snapshots ORDER BY source_match_id, replay_tick"
-        ).fetchall()
+    destination.execute(
+        f"UPDATE historical_match_economy_snapshots SET {field} = %s WHERE source_match_id = %s AND replay_tick = 1000",
+        (value, mid),
+    )
+    destination.execute(
+        "DELETE FROM historical_match_economy_snapshots WHERE source_match_id = %s AND replay_tick = 2800",
+        (mid,),
+    )
+    before = destination.execute(
+        "SELECT * FROM historical_match_economy_snapshots ORDER BY source_match_id, replay_tick"
+    ).fetchall()
     assert importer.main(["--apply"]) == 1
     assert "conflict with the canonical" in capsys.readouterr().err
-    with sqlite3.connect(destination) as connection:
-        assert (
-            connection.execute(
-                "SELECT * FROM historical_match_economy_snapshots ORDER BY source_match_id, replay_tick"
-            ).fetchall()
-            == before
-        )
+    assert (
+        destination.execute(
+            "SELECT * FROM historical_match_economy_snapshots ORDER BY source_match_id, replay_tick"
+        ).fetchall()
+        == before
+    )
 
 
 @pytest.mark.parametrize(

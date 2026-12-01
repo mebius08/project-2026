@@ -1,15 +1,13 @@
-from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone, timedelta
 import csv
 import json
-from pathlib import Path
-import sqlite3
 
 import psycopg
 import pytest
 
 from app.replay_pov_features import extract_pov_features
+from tests.history_test_helpers import load_postgres_schema
 from tests.test_import_compact_economy import compact_fixture
 from tests.test_replay_pov_features import _inputs
 from tools import import_replay_batch as cli
@@ -147,78 +145,16 @@ def test_different_source_durations_are_diagnostic_not_invented_end_time(sources
     assert bundle.economy[-1]["actual_game_time_seconds"] == 60.0003
 
 
-class Cursor:
-    def __init__(self, connection, raw):
-        self.connection, self.raw = connection, raw
-
-    def execute(self, query, params=()):
-        text = query if isinstance(query, str) else query.as_string()
-        self.connection.events.append(text)
-        self.raw.execute(text.replace("%s", "?"), params)
-
-    def executemany(self, query, rows):
-        text = query.as_string()
-        self.connection.events.append(text)
-        rows = [tuple(v.isoformat() if isinstance(v, datetime) else v for v in r) for r in rows]
-        if ("historical_match_pov_snapshots" in text and rows
-                and rows[0][1] == self.connection.fail_pov_match):
-            raise psycopg.IntegrityError("POV write failed")
-        self.raw.executemany(text.replace("%s", "?"), rows)
-
-    @property
-    def rowcount(self):
-        return self.raw.rowcount
-
-    def fetchall(self):
-        columns = [d[0] for d in self.raw.description]
-        return [tuple(datetime.fromisoformat(v) if c in ("started_at", "ended_at", "ingested_at")
-                      and isinstance(v, str) else v for c, v in zip(columns, row, strict=True))
-                for row in self.raw.fetchall()]
-
-
-class Connection:
-    def __init__(self, raw):
-        self.raw, self.events, self.fail_pov_match = raw, [], None
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *args):
-        pass
-
-    @contextmanager
-    def transaction(self):
-        self.raw.execute("BEGIN")
-        try:
-            yield
-            self.raw.commit()
-        except BaseException:
-            self.raw.rollback()
-            raise
-
-    def execute(self, query):
-        assert query == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
-
-    @contextmanager
-    def cursor(self):
-        raw = self.raw.cursor()
-        try:
-            yield Cursor(self, raw)
-        finally:
-            raw.close()
-
-    def counts(self):
-        return [self.raw.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-                for table, _ in cli.TABLES]
-
-
 @pytest.fixture
-def database():
-    with sqlite3.connect(":memory:", isolation_level=None) as raw:
-        raw.execute("PRAGMA foreign_keys=ON")
-        for schema in ("postgres_schema.sql", "postgres_economy_schema.sql", "postgres_pov_schema.sql"):
-            raw.executescript((Path("app/storage") / schema).read_text())
-        yield Connection(raw)
+def database(postgres_db):
+    load_postgres_schema(postgres_db, "postgres_economy_schema.sql", "postgres_pov_schema.sql")
+    postgres_db.events.clear()
+    return postgres_db
+
+
+def counts(database):
+    return [database.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            for table, _ in cli.TABLES]
 
 
 def test_shared_transaction_and_idempotence_preserve_first_ingestion(sources, database):
@@ -227,44 +163,36 @@ def test_shared_transaction_and_idempotence_preserve_first_ingestion(sources, da
     assert list(inserted.values()) == [1, 2, 4]
     repeat = replace(bundle, match=replace(bundle.match, ingested_at=AT + timedelta(days=1)))
     assert list(cli.apply_bundle(database, repeat).values()) == [0, 0, 0]
-    assert database.counts() == [1, 2, 4]
+    assert counts(database) == [1, 2, 4]
     assert not any("CREATE" in e for e in database.events)
-    actual = database.raw.execute("SELECT ingested_at FROM historical_matches").fetchone()[0]
-    assert datetime.fromisoformat(actual) == AT
+    actual = database.execute("SELECT ingested_at FROM historical_matches").fetchone()[0]
+    assert actual == AT
 
 
 def test_pov_failure_rolls_back_whole_match_and_preserves_previous(sources, database):
     first, second = cli.prepare(sources(1), AT), cli.prepare(sources(2), AT)
     cli.apply_bundle(database, first)
-    database.fail_pov_match = "2"
+    database.execute("ALTER TABLE historical_match_pov_snapshots "
+                     "ADD CONSTRAINT test_reject_match CHECK (source_match_id <> '2')")
     with pytest.raises(psycopg.IntegrityError):
         cli.apply_bundle(database, second)
-    assert database.counts() == [1, 2, 4]
-    assert database.raw.execute("SELECT source_match_id FROM historical_matches").fetchall() == [("1",)]
+    assert counts(database) == [1, 2, 4]
+    assert database.execute("SELECT source_match_id FROM historical_matches").fetchall() == [("1",)]
 
 
 def test_conflicting_data_is_not_overwritten(sources, database):
     bundle = cli.prepare(sources(1), AT)
     cli.apply_bundle(database, bundle)
-    database.raw.execute("UPDATE historical_match_economy_snapshots SET radiant_net_worth=99999")
+    database.execute("UPDATE historical_match_economy_snapshots SET radiant_net_worth=99999")
     with pytest.raises(ValueError, match="conflict"):
         cli.apply_bundle(database, bundle)
-    assert database.counts() == [1, 2, 4]
-    assert database.raw.execute("SELECT MIN(radiant_net_worth) FROM historical_match_economy_snapshots").fetchone()[0] == 99999
+    assert counts(database) == [1, 2, 4]
+    assert database.execute("SELECT MIN(radiant_net_worth) FROM historical_match_economy_snapshots").fetchone()[0] == 99999
 
 
 def configure_main(monkeypatch, database, source_manifest):
     monkeypatch.setattr(cli, "MANIFESTS", (source_manifest,))
-    monkeypatch.setattr(cli, "schema_preflight", lambda c: None)
-    monkeypatch.setattr(cli, "postgres_connection_options_from_env", lambda: {})
-    calls = []
-
-    def connect(**options):
-        calls.append(options)
-        return database
-
-    monkeypatch.setattr(cli.psycopg, "connect", connect)
-    return calls
+    return database.calls
 
 
 def test_cli_preflight_is_database_read_only(sources, database, tmp_path, monkeypatch):
@@ -272,8 +200,8 @@ def test_cli_preflight_is_database_read_only(sources, database, tmp_path, monkey
     calls = configure_main(monkeypatch, database, path)
     assert cli.main([]) == 0
     assert calls[0]["options"] == "-c default_transaction_read_only=on"
-    assert len(calls) == 1 and database.counts() == [0, 0, 0]
-    assert all(e.startswith("SELECT") for e in database.events)
+    assert len(calls) == 1 and counts(database) == [0, 0, 0]
+    assert all(e.startswith(("SELECT", "SET TRANSACTION")) for e in database.events)
 
 
 @pytest.mark.parametrize("destination", ["manifest", "compact", "dem"])
@@ -289,7 +217,7 @@ def test_report_never_overwrites_source_files(sources, database, tmp_path, monke
         cli.main(["--apply", "--report", str(target)])
     assert exc.value.code == 2
     assert target.read_bytes() == before
-    assert not calls and database.counts() == [0, 0, 0]
+    assert not calls and counts(database) == [0, 0, 0]
 
 
 def test_cli_limit_resume_and_repeated_import(sources, database, tmp_path, monkeypatch):
@@ -297,7 +225,7 @@ def test_cli_limit_resume_and_repeated_import(sources, database, tmp_path, monke
     configure_main(monkeypatch, database, path)
     for _ in range(2):
         assert cli.main(["--apply", "--limit", "1"]) == 0
-    assert database.counts() == [2, 4, 8]
+    assert counts(database) == [2, 4, 8]
     assert cli.main(["--apply"]) == 0
     report = json.loads((tmp_path / "output/postgres-replay-import/report.json").read_text())
     assert all(r["status"] == "SKIPPED" for r in report["matches"])
@@ -306,10 +234,11 @@ def test_cli_limit_resume_and_repeated_import(sources, database, tmp_path, monke
 def test_cli_records_failure_but_commits_later_match(sources, database, tmp_path, monkeypatch):
     path = manifest(tmp_path / "output/manifest.json", [sources(1), sources(2)])
     configure_main(monkeypatch, database, path)
-    database.fail_pov_match = "1"
+    database.execute("ALTER TABLE historical_match_pov_snapshots "
+                     "ADD CONSTRAINT test_reject_match CHECK (source_match_id <> '1')")
     assert cli.main(["--apply"]) == 1
-    assert database.counts() == [1, 2, 4]
-    assert database.raw.execute("SELECT source_match_id FROM historical_matches").fetchall() == [("2",)]
+    assert counts(database) == [1, 2, 4]
+    assert database.execute("SELECT source_match_id FROM historical_matches").fetchall() == [("2",)]
     report = json.loads((tmp_path / "output/postgres-replay-import/report.json").read_text())
     assert report["errors"][0]["match_id"] == "1"
     assert report["matches"][0]["match_id"] == "2"

@@ -1,6 +1,5 @@
 import pytest
 
-from app.history.domain import normalize_team_name
 from app.tournaments import (
     EWC_2026_DOTA,
     CompetitiveStage,
@@ -93,23 +92,3 @@ def test_parse_unknown_ewc_stage_is_safe() -> None:
         parse_ewc_2026_stage("unknown label").competitive_stage
         is CompetitiveStage.UNKNOWN
     )
-
-
-def test_team_organization_tags_are_not_roster_aliases() -> None:
-    assert normalize_team_name("Tundra Esports") != normalize_team_name("1W")
-    assert normalize_team_name("HEROIC") != normalize_team_name("LGD Gaming")
-
-
-@pytest.mark.parametrize(
-    ("raw_name", "expected"),
-    [
-        (" TEAM SPIRIT ", "team spirit"),
-        ("Team   Spirit", "team spirit"),
-        ("Team\tSpirit", "team spirit"),
-        ("Team\nSpirit", "team spirit"),
-        ("", ""),
-        ("   \t\n  ", ""),
-    ],
-)
-def test_normalize_team_name(raw_name: str, expected: str) -> None:
-    assert normalize_team_name(raw_name) == expected

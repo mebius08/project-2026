@@ -1,4 +1,3 @@
-from contextlib import contextmanager
 from copy import deepcopy
 from decimal import Decimal
 import json
@@ -8,7 +7,7 @@ import psycopg
 import pytest
 
 from tests.test_import_hero_snapshots import (
-    Cursor as HeroCursor, database as database,
+    database as database, seed_hero_parents,
 )
 from tests.test_import_replay_batch import sources as sources
 from tools import import_hero_snapshots as heroes
@@ -165,50 +164,15 @@ def test_manifests_include_originals_deduplicate_and_protect_sources(inputs, tmp
         cli.discover((second,))
 
 
-class Cursor(HeroCursor):
-    def execute(self, query, params=()):
-        text = query if isinstance(query, str) else query.as_string()
-        if self.db.fail_spatial and text.startswith(f'INSERT INTO "{cli.HERO_TABLE}"'):
-            raise psycopg.IntegrityError('spatial insert failed')
-        return super().execute(query, params)
-
-    def fetchall(self):
-        if self.result is not None:
-            return self.result
-        cols = [d[0] for d in self.raw.description]
-        numeric = {'actual_game_time_seconds', 'x', 'y', 'offset_x', 'offset_y'}
-        return [tuple(Decimal(v) if c in numeric and v is not None else v
-                      for c, v in zip(cols, r, strict=True)) for r in self.raw.fetchall()]
-
-
 @pytest.fixture
-def spatial_db(database, monkeypatch):
-    database.fail_spatial = False
-    @contextmanager
-    def cursor():
-        raw = database.raw.cursor()
-        try:
-            yield Cursor(database, raw)
-        finally:
-            raw.close()
-    monkeypatch.setattr(database, 'cursor', cursor)
-    execute = database.execute
-    def exact_schema(text):
-        # SQLite TEXT is a test double for exact PostgreSQL NUMERIC. Its CHECK
-        # comparisons need explicit numeric casts rather than TEXT ordering.
-        for axis in ('x', 'y'):
-            name = f'offset_{axis}'
-            text = text.replace(f'{name} >= 0 AND {name} < 256',
-                                f'CAST({name} AS REAL) >= 0 AND CAST({name} AS REAL) < 256')
-        execute(text.replace(' NUMERIC,', ' TEXT,'))
-    monkeypatch.setattr(database, 'execute', exact_schema)
+def spatial_db(database):
     database.execute(heroes.SCHEMA.read_text())
     return database
 
 
 def seed(db, record):
     data = heroes.prepare(record[:3])
-    db.add_parent(data)
+    seed_hero_parents(db, data)
     heroes.apply_match(db, data)
 
 
@@ -216,7 +180,7 @@ def old_rows(db):
     tables = ('historical_matches', 'historical_match_economy_snapshots', 'historical_match_pov_snapshots',
               'historical_match_death_predictions', 'opendota_pro_matches',
               heroes.HERO_TABLE, heroes.ITEM_TABLE)
-    return {t: db.raw.execute(f'SELECT * FROM {t}').fetchall() for t in tables}
+    return {t: db.execute(f'SELECT * FROM {t}').fetchall() for t in tables}
 
 
 def test_bulk_idempotence_nulls_fk_conflicts_and_old_table_preservation(inputs, spatial_db, monkeypatch):
@@ -228,15 +192,15 @@ def test_bulk_idempotence_nulls_fk_conflicts_and_old_table_preservation(inputs, 
     monkeypatch.setattr(heroes, 'PAGE_SIZE', 7)
     spatial_db.events.clear()
     assert list(cli.apply_match(spatial_db, data).values()) == [2, 20]
-    assert len([t for t, _ in spatial_db.events if t.startswith('INSERT')]) == 4
+    assert len([t for t in spatial_db.events if t.startswith('INSERT')]) == 4
     assert list(cli.apply_match(spatial_db, data).values()) == [0, 0]
     assert before == old_rows(spatial_db)
-    assert spatial_db.raw.execute(f'SELECT x,y,life_state,position_status FROM {cli.HERO_TABLE} WHERE replay_tick=1000 AND player_slot=9').fetchone() == (None, None, 2, 'HERO_NOT_ALIVE')
+    assert spatial_db.execute(f'SELECT x,y,life_state,position_status FROM {cli.HERO_TABLE} WHERE replay_tick=1000 AND player_slot=9').fetchone() == (None, None, 2, 'HERO_NOT_ALIVE')
     with pytest.raises(psycopg.IntegrityError), spatial_db.transaction():
         with spatial_db.cursor() as cursor:
             row = (*data.players[0][:2], 9999, *data.players[0][3:])
             heroes.insert_pages(cursor, cli.HERO_TABLE, cli.HERO_COLUMNS, (*cli.KEY, 'player_slot'), [row])
-    spatial_db.raw.execute(f'UPDATE {cli.HERO_TABLE} SET hero_id=999 WHERE player_slot=0')
+    spatial_db.execute(f'UPDATE {cli.HERO_TABLE} SET hero_id=999 WHERE player_slot=0')
     with pytest.raises(ValueError, match='conflict'):
         cli.apply_match(spatial_db, data)
 
@@ -248,13 +212,13 @@ def test_failure_rolls_back_only_current_match_and_parent_identity_is_required(i
     spatial_db.execute(cli.SCHEMA.read_text())
     first, second = cli.prepare(one), cli.prepare(two)
     cli.apply_match(spatial_db, first)
-    spatial_db.fail_spatial = True
+    spatial_db.execute(f"ALTER TABLE {cli.HERO_TABLE} "
+                       "ADD CONSTRAINT test_reject_match CHECK (source_match_id <> '2')")
     with pytest.raises(psycopg.IntegrityError):
         cli.apply_match(spatial_db, second)
-    assert spatial_db.raw.execute(f'SELECT count(*) FROM {cli.FRAME_TABLE}').fetchone()[0] == 2
-    assert spatial_db.raw.execute(f'SELECT count(*) FROM {cli.HERO_TABLE}').fetchone()[0] == 20
-    spatial_db.fail_spatial = False
-    spatial_db.raw.execute(f'UPDATE {heroes.HERO_TABLE} SET replay_sha256=? WHERE source_match_id=?', ('f' * 64, '2'))
+    assert spatial_db.execute(f'SELECT count(*) FROM {cli.FRAME_TABLE}').fetchone()[0] == 2
+    assert spatial_db.execute(f'SELECT count(*) FROM {cli.HERO_TABLE}').fetchone()[0] == 20
+    spatial_db.execute(f'UPDATE {heroes.HERO_TABLE} SET replay_sha256=%s WHERE source_match_id=%s', ('f' * 64, '2'))
     with pytest.raises(ValueError, match='SHA/clock'):
         cli.apply_match(spatial_db, second)
     with pytest.raises(ValueError, match='absent'):
@@ -271,17 +235,11 @@ def test_preflight_read_only_apply_limit_resume_and_no_source_overwrite(inputs, 
     manifest = tmp_path / 'output/manifest.json'
     manifest.write_text(json.dumps(dict(matches=entries)))
     monkeypatch.setattr(cli, 'MANIFESTS', (manifest,))
-    monkeypatch.setattr(cli, 'postgres_connection_options_from_env', lambda: {})
-    calls = []
-    def connect(**kwargs):
-        calls.append(kwargs)
-        return spatial_db
-    monkeypatch.setattr(cli.psycopg, 'connect', connect)
     spatial_db.events.clear()
     assert cli.main([]) == 0
-    assert len(calls) == 1 and calls[0]['options'] == '-c default_transaction_read_only=on'
-    assert all(t.startswith('SELECT') for t, _ in spatial_db.events)
-    assert spatial_db.raw.execute('SELECT name FROM sqlite_master WHERE name=?', (cli.FRAME_TABLE,)).fetchone() is None
+    assert len(spatial_db.calls) == 1 and spatial_db.calls[0]['options'] == '-c default_transaction_read_only=on'
+    assert all(t.startswith(('SELECT', 'SET TRANSACTION')) for t in spatial_db.events)
+    assert spatial_db.execute('SELECT to_regclass(%s)', (cli.FRAME_TABLE,)).fetchone() == (None,)
     assert cli.main(['--apply', '--limit', '1']) == 0
     assert cli.main(['--apply', '--limit', '1']) == 0  # Skip first, resume second.
     assert cli.main(['--apply']) == 0
