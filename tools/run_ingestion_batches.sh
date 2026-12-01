@@ -49,7 +49,7 @@ CHECKPOINT="$OUTPUT/target-replays/manifest.json"
 AS_OF=2026-10-26T01:52:53Z
 [[ -x "$PYTHON" ]] || die "Missing Python: $PYTHON"
 [[ -f "$CHECKPOINT" ]] || die "Existing checkpoint is missing: $CHECKPOINT"
-for module in ingest_target_replays import_replay_batch import_hero_snapshots import_spatial_snapshots import_enemy_observations; do
+for module in ingest_target_replays import_replay_batch; do
     [[ -f "$ROOT/tools/$module.py" ]] || die "Missing tools/$module.py"
 done
 
@@ -88,8 +88,7 @@ interrupted() {
 trap 'interrupted SIGINT' INT
 trap 'interrupted SIGTERM' TERM
 
-# Small read-only checks, not an ingestion implementation. Times/targets and
-# replay payloads are exclusively handled by the existing five CLI modules.
+# Read-only checks. Replay payloads are handled by the ingestion and import CLI tools.
 inspect_state() {
     "$PYTHON" -B - "$CHECKPOINT" "$@" <<'PY'
 import hashlib
@@ -176,7 +175,7 @@ try:
         print(len(parsed.keys() - previous.keys()), reason, breaker)
     elif action == 'report':
         report = json.loads(Path(args[0]).read_text())
-        allowed = ('COMPATIBLE',) if args[1] == 'preflight' else ('IMPORTED', 'SKIPPED')
+        allowed = ('IMPORTED', 'SKIPPED')
         rows = report['matches']
         if (report.get('errors') or report.get('fatal_error')
                 or len(rows) != report['compatible_matches']
@@ -209,7 +208,7 @@ if ((run == 0)); then
     say "DRY RUN: no DB connection, downloads, parsing or imports."
     say "Plan: up to $max_batches batches; limit=$batch_limit; minimum=$min_free_gib GiB."
     say "$PYTHON -B -m tools.ingest_target_replays --as-of $AS_OF --limit $batch_limit --min-free-gib $min_free_gib --run"
-    say "Then preflight and --apply: import_replay_batch -> import_hero_snapshots -> import_spatial_snapshots -> import_enemy_observations."
+    say "Then import_replay_batch --apply: integrated preflight and per-match import."
     say "--run checks exported POSTGRES_* and the populated existing DB before every batch."
     final_reason='DRY_RUN'
     exit 0
@@ -238,19 +237,15 @@ for ((batch=1; batch<=max_batches; batch++)); do
     fi
     [[ "$reason" != LOW_DISK_SPACE ]] || die "LOW_DISK_SPACE; verified files retained for later import"
     if checked=$(inspect_state disk "$min_free_gib" 2>&1); then say "$checked"; else say "$checked"; die "Disk check failed; verified files retained for later import"; fi
-    for module in import_replay_batch import_hero_snapshots import_spatial_snapshots import_enemy_observations; do
-        for mode in preflight apply; do
-            report="$prefix-$module-$mode.json"
-            if ! checked=$(inspect_state disk "$min_free_gib" 2>&1); then
-                say "$checked"; die "Disk check failed before $module $mode; progress retained"
-            fi
-            say "Batch $batch: $module $mode"
-            args=(--report "$report")
-            [[ "$mode" != apply ]] || args+=(--apply)
-            run_cli "$prefix-$module-$mode.log" "tools.$module" "${args[@]}" || die "$module $mode failed; see $prefix-$module-$mode.log"
-            if checked=$(inspect_state report "$report" "$mode" 2>&1); then say "$checked"; else say "$checked"; die "$module report verification failed"; fi
-        done
-    done
+    report="$prefix-import.json"
+    say "Batch $batch: preflight and import of all channels"
+    run_cli "$prefix-import.log" tools.import_replay_batch --apply --report "$report" ||
+        die "Replay batch import failed; see $prefix-import.log"
+    if checked=$(inspect_state report "$report" 2>&1); then
+        say "$checked"
+    else
+        say "$checked"; die "Replay batch report verification failed"
+    fi
     imported_new_total=$((imported_new_total + new_parsed))
     case "$reason" in
         REPEATED_ERRORS)

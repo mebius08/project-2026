@@ -167,106 +167,42 @@ docker compose logs web db
 docker compose down
 ```
 
-### Import historical replay matches
+### Import manifest-confirmed replays
 
-Validate the four canonical compact records with `python -m tools.import_compact_matches`.
-For a reachable PostgreSQL with the historical match schema, export the five
-`POSTGRES_*` environment variables and add `--apply`. The match key
-`(source, source_match_id)` keeps repeat imports from overwriting existing rows.
-
-### Import historical replay economy
-
-Validate the four canonical compact files without connecting to PostgreSQL:
+Export the PostgreSQL connection variables for the existing database. The batch
+command verifies successful manifest entries and commits each match separately.
+It imports the catalog, economy, Team POV, heroes, inventory, GLOBAL spatial
+frames and enemy observations. A repeat run fills missing rows and reports
+conflicts in existing values. Checkpoint and source artifacts are read-only.
 
 ```bash
-python -m tools.import_compact_economy
+python -m tools.import_replay_batch          # Read-only database preflight
+python -m tools.import_replay_batch --apply
+python -m tools.import_replay_batch --apply --match-id "$MATCH_ID"
 ```
 
-The importer uses `load_replay_trajectory`: clocks must be `PROVEN`, team totals
-must agree with player totals, and required economic values cannot be missing.
-One row per snapshot stores both teams' net worth, current gold and total XP,
-plus replay SHA-256, replay tick and actual callback time taken directly from
-`source_game_time_seconds`. Nominal `game_time_seconds` is not used as the stored
-timestamp. Compact callbacks can be synthetic; this import does not claim that
-they are real network frames or that full economy is available from a LIVE feed.
-The data is historical oracle context for future charts.
-
-After the four historical catalog entries have been imported, rebuild the web
-image to include the separate economy schema. With Compose's database running,
-apply explicitly using its existing connection settings:
+`--manifest PATH` can select an existing manifest under
+`tools/replay_probe/output/`. `--limit N` limits incomplete matches attempted.
+Use `--channel core`, `heroes`, `spatial` or `enemy` to recover one group.
+Channel recovery checks that its required parent rows are already present.
+For early checkpoint references missing manifest OpenDota metadata, recover
+the catalog, economy and paired POV together using the saved metadata or
+`selection.json`:
 
 ```bash
-docker compose build web
-docker compose run --rm --no-deps \
-  --volume "$PWD/tools:/srv/app/tools:ro" \
-  web python -m tools.import_compact_economy --apply
+python -m tools.import_replay_batch --apply --match-id "$MATCH_ID" \
+  --channel core --metadata "$LOCAL_METADATA_JSON"
 ```
 
-Omit `--apply` to dry-run inside that same container. A PostgreSQL instance
-reachable from the host can also use the local command with `--apply` and the
-existing five `POSTGRES_*` environment variables.
+The early replay preset uses its existing catalog/economy/POV when importing
+the downstream channels. Current gold retains the component-completeness
+limitation. Missing positions and inventory observations retain their original
+semantics. GLOBAL and Team POV are stored separately.
 
-`historical_match_economy_snapshots` has a foreign key to
-`historical_matches(source, source_match_id)`, with unique replay ticks and actual
-times per match. The importer creates only the new table, inside the same
-transaction as all snapshot inserts; it never creates or updates catalog records.
-An identical repeated import skips existing snapshots. Conflicting values, replay
-hashes or frame sets fail instead of overwriting data. Any write/validation error
-rolls back the batch; failures return exit code 1. Dry-run checks local inputs
-only and does not check existing PostgreSQL parents or snapshots.
-
-### Import historical team POV features
-
-Validate the existing four-match POV CSV without contacting PostgreSQL:
-
-```bash
-python -m tools.import_pov_features
-```
-
-The default input is
-`tools/replay_probe/output/global-pov-oracle-four-matches/pov-features.csv`;
-`--csv-path PATH` selects an explicit copy. The importer requires the existing
-16-column team POV schema and all 2242 rows: 774 for `8960991322`, 532 for
-`8960882635`, 524 for `8958734008`, and 412 for `8957013760`. It validates replay
-SHA consistency, unique match/tick/team keys, exact Radiant/Dire pairing, increasing
-actual times/ticks, counts, feature availability and original status codes.
-
-The separate `historical_match_pov_snapshots` table references the existing
-catalog through `(source, source_match_id)`, using source `replay_clarity`.
-It stores replay SHA, actual time, tick, POV team, the three requested enemy
-counts, nearest visible enemy distance, own team spread and both feature status
-fields. Missing distances/spread remain SQL NULL, never zero. Zero is preserved
-when it is an actual supplied value. `visible_enemy_count` counts raw visibility
-flags, which may persist after death; `visible_enemy_with_position_count` counts
-VISIBLE enemies with verified living positions. Neither field establishes the
-total number of living enemies.
-
-CSV `game_time_seconds` is already the actual source frame time from the
-validated spatial/visibility export. It is stored as
-`actual_game_time_seconds`, without rounding or substituting the nominal grid.
-The importer copies the requested feature subset at that same time and tick;
-it performs no frame joins, replay processing or feature recomputation. Extra
-CSV columns are rejected; GLOBAL coordinates, future labels and last-seen
-positions are not imported. Raw clock/visibility guarantees remain those of the
-upstream extractor; CSV validation does not independently re-prove them. These
-are historical team POV observations, not a confirmed available LIVE feed.
-
-After the catalog parents exist, rebuild the web image to include the new SQL
-file. With Compose's PostgreSQL running, apply only when explicitly intended:
-
-```bash
-docker compose build web
-docker compose run --rm --no-deps \
-  --volume "$PWD/tools:/srv/app/tools:ro" \
-  web python -m tools.import_pov_features --apply
-```
-
-For PostgreSQL reachable from the host, use `python -m tools.import_pov_features
---apply` with the existing five `POSTGRES_*` variables exported. Dry-run is the
-default and does not need those settings. Table creation and all inserts share
-one transaction. Identical repeated imports skip existing rows; conflicting
-values, statuses, SHA or frame sets fail and roll back rather than overwrite.
-Other tables and source files are not modified. Errors return exit code 1.
+`bash tools/run_ingestion_batches.sh --run` performs download/parse and calls
+the importer once, including its preflight. Run the importer directly to resume
+database writes from the checkpoint without downloading. Its default report is
+`tools/replay_probe/output/postgres-replay-import/report.json`.
 
 ### Import experimental historical OOF death predictions
 

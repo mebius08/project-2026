@@ -9,16 +9,18 @@ import pytest
 from tests.test_import_hero_snapshots import (
     database as database, seed_hero_parents,
 )
-from tests.test_import_replay_batch import sources as sources
+from tests.test_import_replay_batch import prepare_channel, sources as sources
+from tools import import_replay_batch as batch
 from tools import import_hero_snapshots as heroes
 from tools import import_spatial_snapshots as cli
 
 
+def _prepare(record):
+    return prepare_channel(record, "spatial")
+
+
 @pytest.fixture
-def inputs(sources, tmp_path, monkeypatch):
-    for module in (cli, heroes):
-        monkeypatch.setattr(module, "ROOT", tmp_path)
-        monkeypatch.setattr(module, "OUTPUT", tmp_path / "output")
+def inputs(sources, tmp_path):
 
     def make(mid=1):
         entry = sources(mid)
@@ -36,7 +38,7 @@ def inputs(sources, tmp_path, monkeypatch):
         cpath.write_text(cpath.read_text().replace(
             '0.0002', '0.000200000000000000123456789'))
         for artifact in (spatial, compact):
-            artifact["sha256"] = heroes.sha256(tmp_path / artifact["path"])
+            artifact["sha256"] = batch.sha256(tmp_path / artifact["path"])
         return entry, (mid, entry["dem_sha256"], compact, spatial)
     return make
 
@@ -47,12 +49,12 @@ def update(record, root, change, index=3):
     doc = json.loads(path.read_text())
     change(doc)
     path.write_text(re.sub(r'0\.0002[0-9]*', '0.000200000000000000123456789', json.dumps(doc)))
-    artifact["sha256"] = heroes.sha256(path)
+    artifact["sha256"] = batch.sha256(path)
 
 
 def test_exact_decimal_identity_coordinates_null_life_and_global_only(inputs):
     _, record = inputs()
-    data = cli.prepare(record)
+    data = _prepare(record)
     assert len(data.frames) == 2 and len(data.players) == 20
     assert data.frames[0][3] == Decimal('0.000200000000000000123456789')
     assert data.frames[0][5] == 'HISTORICAL_ORACLE'
@@ -73,8 +75,8 @@ def test_decimal_coordinates_are_not_converted_to_float(inputs, tmp_path):
     text = path.read_text().replace('"x": 0,', '"x": 0.000000000000000000123456789,')
     text = text.replace('"offset_x": 0,', '"offset_x": 0.000000000000000000123456789,')
     path.write_text(text)
-    record[3]['sha256'] = heroes.sha256(path)
-    p = dict(zip(cli.HERO_COLUMNS, cli.prepare(record).players[0], strict=True))
+    record[3]['sha256'] = batch.sha256(path)
+    p = dict(zip(cli.HERO_COLUMNS, _prepare(record).players[0], strict=True))
     assert p['x'] == p['offset_x'] == Decimal('0.000000000000000000123456789')
 
 
@@ -128,7 +130,7 @@ def test_invalid_sources_fail_before_writes(inputs, tmp_path, damage):
     else:
         update(record, tmp_path, change)
     with pytest.raises(ValueError):
-        cli.prepare(record)
+        _prepare(record)
 
 
 def test_pauses_use_source_ticks_without_seconds_to_tick_arithmetic(inputs, tmp_path):
@@ -138,30 +140,8 @@ def test_pauses_use_source_ticks_without_seconds_to_tick_arithmetic(inputs, tmp_
             d.update(pause_ticks=900, pause_seconds=30, pause_witnessed=True)
             d['snapshots'][1]['replay_tick'] = 3700
         update(record, tmp_path, change, index)
-    data = cli.prepare(record)
+    data = _prepare(record)
     assert data.frames[1][2:4] == (3700, Decimal('60.0003'))
-
-
-def test_manifests_include_originals_deduplicate_and_protect_sources(inputs, tmp_path):
-    entry, _ = inputs()
-    first, second = tmp_path / 'output/a.json', tmp_path / 'output/b.json'
-    first.write_text(json.dumps(dict(matches=[entry])))
-    second.write_text(json.dumps(dict(matches={'1': dict(entry, existing=True),
-        '2': dict(match_id=2, status='PARSE_ERROR')})))
-    records, excluded, protected = cli.discover((first, second))
-    assert len(records) == 1 and records[0][0] == 1
-    assert excluded == [dict(match_id=2, status='PARSE_ERROR')]
-    assert tmp_path / records[0][3]['path'] in protected
-    doc = json.loads(second.read_text())
-    a = next(a for a in doc['matches']['1']['artifacts'] if a['path'].endswith('.compact.spatial.json'))
-    a['sha256'] = 'f' * 64
-    second.write_text(json.dumps(doc))
-    with pytest.raises(ValueError, match='Conflicting spatial'):
-        cli.discover((first, second))
-    doc['matches']['1']['artifacts'].remove(a)
-    second.write_text(json.dumps(doc))
-    with pytest.raises(ValueError, match='one canonical'):
-        cli.discover((second,))
 
 
 @pytest.fixture
@@ -171,7 +151,7 @@ def spatial_db(database):
 
 
 def seed(db, record):
-    data = heroes.prepare(record[:3])
+    data = prepare_channel(record[:3], "heroes")
     seed_hero_parents(db, data)
     heroes.apply_match(db, data)
 
@@ -188,7 +168,7 @@ def test_bulk_idempotence_nulls_fk_conflicts_and_old_table_preservation(inputs, 
     seed(spatial_db, record)
     before = old_rows(spatial_db)
     spatial_db.execute(cli.SCHEMA.read_text())
-    data = cli.prepare(record)
+    data = _prepare(record)
     monkeypatch.setattr(heroes, 'PAGE_SIZE', 7)
     spatial_db.events.clear()
     assert list(cli.apply_match(spatial_db, data).values()) == [2, 20]
@@ -210,7 +190,7 @@ def test_failure_rolls_back_only_current_match_and_parent_identity_is_required(i
     seed(spatial_db, one)
     seed(spatial_db, two)
     spatial_db.execute(cli.SCHEMA.read_text())
-    first, second = cli.prepare(one), cli.prepare(two)
+    first, second = _prepare(one), _prepare(two)
     cli.apply_match(spatial_db, first)
     spatial_db.execute(f"ALTER TABLE {cli.HERO_TABLE} "
                        "ADD CONSTRAINT test_reject_match CHECK (source_match_id <> '2')")
@@ -222,7 +202,7 @@ def test_failure_rolls_back_only_current_match_and_parent_identity_is_required(i
     with pytest.raises(ValueError, match='SHA/clock'):
         cli.apply_match(spatial_db, second)
     with pytest.raises(ValueError, match='absent'):
-        cli.check_parent(spatial_db, cli.prepare(inputs(3)[1]))
+        cli.check_parent(spatial_db, _prepare(inputs(3)[1]))
 
 
 def test_preflight_read_only_apply_limit_resume_and_no_source_overwrite(inputs, spatial_db, tmp_path, monkeypatch):
@@ -234,31 +214,31 @@ def test_preflight_read_only_apply_limit_resume_and_no_source_overwrite(inputs, 
     before = old_rows(spatial_db)
     manifest = tmp_path / 'output/manifest.json'
     manifest.write_text(json.dumps(dict(matches=entries)))
-    monkeypatch.setattr(cli, 'MANIFESTS', (manifest,))
+    monkeypatch.setattr(batch, 'MANIFESTS', (manifest,))
     spatial_db.events.clear()
-    assert cli.main([]) == 0
+    assert batch.main(['--channel', 'spatial']) == 0
     assert len(spatial_db.calls) == 1 and spatial_db.calls[0]['options'] == '-c default_transaction_read_only=on'
     assert all(t.startswith(('SELECT', 'SET TRANSACTION')) for t in spatial_db.events)
     assert spatial_db.execute('SELECT to_regclass(%s)', (cli.FRAME_TABLE,)).fetchone() == (None,)
-    assert cli.main(['--apply', '--limit', '1']) == 0
-    assert cli.main(['--apply', '--limit', '1']) == 0  # Skip first, resume second.
-    assert cli.main(['--apply']) == 0
-    report = json.loads((tmp_path / 'output/postgres-spatial-import/report.json').read_text())
+    assert batch.main(['--channel', 'spatial', '--apply', '--limit', '1']) == 0
+    assert batch.main(['--channel', 'spatial', '--apply', '--limit', '1']) == 0  # Skip first, resume second.
+    assert batch.main(['--channel', 'spatial', '--apply']) == 0
+    report = json.loads((tmp_path / 'output/postgres-replay-import/report.json').read_text())
     assert report['planned_missing'] == {cli.FRAME_TABLE: 0, cli.HERO_TABLE: 0}
     assert [m['status'] for m in report['matches']] == ['SKIPPED', 'SKIPPED']
     assert before == old_rows(spatial_db)
     with pytest.raises(SystemExit):
-        cli.main(['--report', str(tmp_path / entries[0]['artifacts'][0]['path'])])
+        batch.main(['--channel', 'spatial', '--report', str(tmp_path / entries[0]['artifacts'][0]['path'])])
 
 
 def test_extra_team_pov_or_future_payload_is_not_copied(inputs, tmp_path):
     _, record = inputs()
-    before = deepcopy(cli.prepare(record))
+    before = deepcopy(_prepare(record))
     def change(d):
         for f in d['snapshots']:
             f.update(last_seen_x=999, target=1)
             for p in f['players']:
                 p.update(pov_team='RADIANT', current_x=999, last_seen_x=999, target=1)
     update(record, tmp_path, change)
-    after = cli.prepare(record)
+    after = _prepare(record)
     assert before == after

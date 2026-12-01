@@ -1,28 +1,15 @@
-"""Import manifest-confirmed GLOBAL spatial observations; default is read-only preflight.
+"""Prepare/store exact GLOBAL spatial frames and hero positions."""
 
-No Team POV/visibility/last-seen payloads, DEM parsing or interpolation. Exact
-NUMERIC observations inherit replay SHA/time/provenance through their frame FK.
---apply creates only the two additive tables and commits one complete match at
-a time. --limit bounds incomplete matches attempted; completed matches are checked.
-"""
-
-import argparse
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal
-import json
-from pathlib import Path
-import sys
 
-import psycopg
 from psycopg import sql
 
-from app.replay_trajectory import load_replay_trajectory
-from app.storage.postgres import postgres_connection_options_from_env
 from tools import import_hero_snapshots as heroes
 
 
-ROOT, OUTPUT, MANIFESTS = heroes.ROOT, heroes.OUTPUT, heroes.MANIFESTS
+ROOT, SOURCE = heroes.ROOT, heroes.SOURCE
 SCHEMA = ROOT / "app/storage/postgres_spatial_schema.sql"
 FRAME_TABLE = "historical_match_spatial_frames"
 HERO_TABLE = "historical_match_spatial_heroes"
@@ -38,7 +25,6 @@ TABLES = ((FRAME_TABLE, FRAME_COLUMNS, KEY),
           (HERO_TABLE, HERO_COLUMNS, (*KEY, "player_slot")))
 CLOCK = ("clock_normalization_status", "clock_normalization_method", "zero_replay_tick",
          "pause_ticks", "pause_seconds", "pause_witnessed", "game_end_time_seconds")
-SOURCE = "replay_clarity"
 
 
 @dataclass
@@ -49,22 +35,6 @@ class SpatialData:
     players: list[tuple]
     compact_clocks: set[tuple]
     roster: set[tuple]
-
-
-def discover(manifests):
-    records, excluded, protected = heroes.discover(manifests)
-    sidecars = {}
-    for manifest in manifests:
-        entries = json.loads(heroes.batch.source_path(manifest).read_text())["matches"]
-        for entry in entries.values() if isinstance(entries, dict) else entries:
-            if entry.get("status", entry.get("parser_status")) not in ("PARSE_OK", "PASSED"):
-                continue
-            found = [a for a in entry["artifacts"] if a["path"].endswith(".compact.spatial.json")]
-            if len(found) != 1:
-                raise ValueError(f"Expected one canonical spatial sidecar: {entry['match_id']}")
-            if sidecars.setdefault(entry["match_id"], found[0]) != found[0]:
-                raise ValueError(f"Conflicting spatial manifest references: {entry['match_id']}")
-    return [(*record, sidecars[record[0]]) for record in records], excluded, protected
 
 
 def integer(value, name, *, maximum=2**63 - 1, nullable=False):
@@ -83,16 +53,7 @@ def number(value, name, *, nullable=False):
     return Decimal(value)
 
 
-def prepare(record):
-    mid, digest, compact_artifact, spatial_artifact = record
-    paths = []
-    for artifact in (compact_artifact, spatial_artifact):
-        path = heroes.batch.source_path(artifact["path"])
-        if heroes.sha256(path) != artifact["sha256"]:
-            raise ValueError(f"Artifact SHA mismatch: {mid}, {path}")
-        paths.append(path)
-    load_replay_trajectory(paths[0])  # Existing compact schema/aggregate validation.
-    compact, spatial = [json.loads(p.read_text(), parse_float=Decimal) for p in paths]
+def prepare(mid, digest, compact, spatial):
     for doc in (compact, spatial):
         if doc["match_id"] != mid or doc["replay_sha256"] != digest:
             raise ValueError(f"Match/replay SHA mismatch: {mid}")
@@ -225,89 +186,3 @@ def apply_match(connection, data):
         if any(check_existing(connection, data, {t: True for t, _, _ in TABLES}).values()):
             raise ValueError("Incomplete spatial transaction")
     return inserted
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apply", action="store_true")
-    parser.add_argument("--limit", type=int)
-    parser.add_argument("--report", type=Path, default=OUTPUT / "postgres-spatial-import/report.json")
-    args = parser.parse_args(argv)
-    if args.limit is not None and args.limit <= 0:
-        parser.error("--limit must be positive")
-    if not args.report.resolve().is_relative_to(OUTPUT.resolve()):
-        parser.error("--report must be inside replay_probe/output")
-    if args.report.resolve() in {Path(p).resolve() for p in MANIFESTS}:
-        parser.error("--report cannot overwrite an input manifest")
-    report = dict(mode="APPLY" if args.apply else "PREFLIGHT", provenance="HISTORICAL_ORACLE",
-                  errors=[], matches=[], source_counts=dict(frames=0, hero_positions=0),
-                  null_positions_by_reason={})
-    try:
-        records, report["excluded"], protected = discover(MANIFESTS)
-        if args.report.resolve() in protected:
-            parser.error("--report cannot overwrite a source artifact")
-        prepared = []
-        nulls = Counter()
-        for record in records:
-            try:
-                data = prepare(record)
-                prepared.append(data)
-                report["source_counts"]["frames"] += len(data.frames)
-                report["source_counts"]["hero_positions"] += len(data.players)
-                for p in data.players:
-                    row = dict(zip(HERO_COLUMNS, p, strict=True))
-                    if row["x"] is None:
-                        nulls[f"{row['position_status']}/life_state={row['life_state']}"] += 1
-            except (ValueError, OSError, KeyError, TypeError, ArithmeticError) as exc:
-                report["errors"].append(dict(match_id=record[0], phase="SOURCE", reason=str(exc)))
-        report["null_positions_by_reason"] = dict(nulls)
-        planned = []
-        with psycopg.connect(**postgres_connection_options_from_env(), autocommit=True,
-                             connect_timeout=5, options="-c default_transaction_read_only=on") as connection:
-            with connection.transaction():
-                connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                with connection.cursor() as cursor:
-                    present = {t: cursor.execute("SELECT to_regclass(%s)", (t,)).fetchone()[0] is not None
-                               for t, _, _ in TABLES}
-                for data in prepared:
-                    try:
-                        check_parent(connection, data)
-                        planned.append((data, check_existing(connection, data, present)))
-                    except ValueError as exc:
-                        report["errors"].append(dict(match_id=data.match_id, phase="DATABASE", reason=str(exc)))
-        report["compatible_matches"] = len(planned)
-        report["planned_missing"] = {t: sum(m[t] for _, m in planned) for t, _, _ in TABLES}
-        if args.apply and planned:
-            with psycopg.connect(**postgres_connection_options_from_env(), autocommit=True,
-                                 connect_timeout=5) as connection:
-                with connection.transaction():
-                    connection.execute(SCHEMA.read_text())
-                attempted = 0
-                for data, missing in planned:
-                    if not any(missing.values()):
-                        report["matches"].append(dict(match_id=data.match_id, status="SKIPPED"))
-                        continue
-                    if args.limit is not None and attempted >= args.limit:
-                        continue
-                    attempted += 1
-                    try:
-                        inserted = apply_match(connection, data)
-                        report["matches"].append(dict(match_id=data.match_id, status="IMPORTED",
-                                                      inserted=inserted, replay_sha256=data.replay_sha256))
-                    except (ValueError, psycopg.Error) as exc:
-                        report["errors"].append(dict(match_id=data.match_id, phase="APPLY", reason=str(exc)))
-                    heroes.save(args.report, report)
-        else:
-            report["matches"] = [dict(match_id=d.match_id, status="COMPATIBLE", missing=m)
-                                  for d, m in planned]
-        heroes.save(args.report, report)
-        print(json.dumps({k: v for k, v in report.items() if k not in ("matches", "excluded")}, indent=2))
-        print("Results: " + json.dumps(dict(Counter(e["status"] for e in report["matches"]))))
-        return 1 if report["errors"] else 0
-    except (ValueError, OSError, KeyError, TypeError, psycopg.Error) as exc:
-        print(f"Spatial import stopped: {exc}", file=sys.stderr)
-        return 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

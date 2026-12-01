@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeVar, cast
 
+from app.replay_trajectory import AGGREGATE_FIELDS
 from app.history.domain import HistoricalMatch, WinnerSide
 from app.tournaments import CompetitiveStage, TournamentRound
 
@@ -94,3 +95,67 @@ def _winner_value(
     if winner_side == "team_b":
         return team_b_value
     return None
+
+
+def compact_fixture(mid):
+    snapshots = []
+    for minute in range(2):
+        players = []
+        for slot in range(10):
+            player = dict(
+                player_slot=slot,
+                team="RADIANT" if slot < 5 else "DIRE",
+                hero_id=slot + 1,
+                hero_name=f"hero_{slot + 1}",
+                level=1,
+                items=[],
+                **{name: 0 for name in AGGREGATE_FIELDS},
+            )
+            player.update(
+                net_worth=500 + slot + minute,
+                current_gold=20 + slot,
+                total_xp=100 * minute + slot,
+            )
+            players.append(player)
+        teams = [
+            dict(
+                team=side,
+                **{
+                    name: sum(p[name] for p in players if p["team"] == side)
+                    for name in AGGREGATE_FIELDS
+                },
+            )
+            for side in ("DIRE", "RADIANT")
+        ]
+        snapshots.append(
+            dict(
+                game_time_seconds=minute * 60,
+                source_game_time_seconds=minute * 60 + (0.0003 if minute else 0.0002),
+                replay_tick=1000 + minute * 1800,
+                game_state=5,
+                teams=teams,
+                players=players,
+            )
+        )
+    return dict(
+        schema_version=1,
+        match_id=mid,
+        replay_sha256=f"{mid:064x}",
+        clarity_version="4.0.1",
+        game_mode=2,
+        league_id=19719,
+        winner=2,
+        radiant_team_id=101,
+        dire_team_id=202,
+        radiant_team_tag="RAD",
+        dire_team_tag="DIR",
+        picks_bans=[],
+        clock_normalization_status="PROVEN",
+        clock_normalization_method="GAME_START_TIME_AND_PAUSE_TICKS",
+        zero_replay_tick=1000,
+        game_end_time_seconds=65.0,
+        pause_ticks=0,
+        pause_seconds=0.0,
+        pause_witnessed=False,
+        snapshots=snapshots,
+    )

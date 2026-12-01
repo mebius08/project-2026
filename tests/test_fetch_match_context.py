@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.replay_fetcher import OpenDotaRateLimitError, OpenDotaRequestError, ReplayFetcher
-from tests.test_import_compact_economy import compact_fixture
+from tests.history_test_helpers import compact_fixture
 from tools import fetch_match_context as cli
 
 
@@ -17,6 +17,8 @@ def inputs(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "ROOT", tmp_path)
     monkeypatch.setattr(cli, "OUTPUT", output)
     monkeypatch.setattr(cli, "DESTINATION", output / "match-context")
+    free = cli.FLOOR + cli.WRITE_RESERVE + 2 * cli.GIB
+    monkeypatch.setattr(cli.shutil, "disk_usage", lambda _: SimpleNamespace(free=free))
     checkpoint = output / "manifest.json"
     monkeypatch.setattr(cli, "CHECKPOINT", checkpoint)
     state = dict(candidates=[], matches={})

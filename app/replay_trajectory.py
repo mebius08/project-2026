@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal, TypedDict, assert_never, cast
 
@@ -224,18 +225,22 @@ def load_replay_trajectory(path: str | Path) -> ReplayTrajectory:
             "Input replay trajectory is unreadable UTF-8 JSON."
         ) from exc
 
+    return validate_replay_trajectory(decode_replay_trajectory(raw))
+
+
+def decode_replay_trajectory(raw, *, parse_float=float):
+    """Decode JSON with the same trust checks for file and batch inputs."""
     try:
-        value = json.loads(
+        return json.loads(
             raw,
             object_pairs_hook=_unique_json_object,
             parse_constant=_reject_non_finite_constant,
+            parse_float=parse_float,
         )
     except json.JSONDecodeError as exc:
         raise ReplayTrajectoryError(
             f"Input replay trajectory is invalid JSON: {exc.msg}."
         ) from exc
-
-    return validate_replay_trajectory(value)
 
 
 def validate_replay_trajectory(value: object) -> ReplayTrajectory:
@@ -792,10 +797,10 @@ def _nullable_non_negative_integer(value: object, path: str) -> int | None:
 
 
 def _number(value: object, path: str) -> float:
-    if type(value) not in (int, float):
+    if type(value) not in (int, float, Decimal):
         raise ReplayTrajectoryError(f"{path} must be numeric.")
     try:
-        result = float(cast(int | float, value))
+        result = float(cast(int | float | Decimal, value))
     except OverflowError as exc:
         raise ReplayTrajectoryError(f"{path} must be finite.") from exc
     if not math.isfinite(result):

@@ -5,15 +5,17 @@ import psycopg
 import pytest
 
 from tests.history_test_helpers import load_postgres_schema, seed_match_parents
-from tests.test_import_replay_batch import sources as sources
+from tests.test_import_replay_batch import prepare_channel, sources as sources
+from tools import import_replay_batch as batch
 from tools import import_hero_snapshots as cli
 
 
-@pytest.fixture
-def inputs(sources, tmp_path, monkeypatch):
-    monkeypatch.setattr(cli, "ROOT", tmp_path)
-    monkeypatch.setattr(cli, "OUTPUT", tmp_path / "output")
+def _prepare(record):
+    return prepare_channel(record, "heroes")
 
+
+@pytest.fixture
+def inputs(sources, tmp_path):
     def make(mid=1):
         entry = sources(mid)
         artifact = next(a for a in entry["artifacts"] if a["path"].endswith(".compact.json"))
@@ -26,14 +28,14 @@ def inputs(sources, tmp_path, monkeypatch):
         # Keep a high-precision source literal through fixture serialization.
         path.write_text(json.dumps(raw).replace('"source_game_time_seconds": 0.0002',
                                                 '"source_game_time_seconds": 0.000200000000000000123456789'))
-        artifact["sha256"] = cli.sha256(path)
+        artifact["sha256"] = batch.sha256(path)
         return entry, (mid, entry["dem_sha256"], artifact)
     return make
 
 
 def test_exact_decimal_identity_null_provenance_and_slot_values(inputs):
     _, record = inputs()
-    data = cli.prepare(record)
+    data = _prepare(record)
     first = dict(zip(cli.HERO_COLUMNS, data.heroes[0], strict=True))
     assert first["actual_game_time_seconds"] == Decimal("0.000200000000000000123456789")
     assert first["player_slot"] == 0 and first["hero_id"] == 1 and first["team"] == "RADIANT"
@@ -66,9 +68,9 @@ def test_invalid_sources_never_become_valid_snapshots(inputs, tmp_path, damage):
     else:
         raw["replay_sha256"] = "f" * 64
     path.write_text(json.dumps(raw))
-    record[2]["sha256"] = cli.sha256(path)
+    record[2]["sha256"] = batch.sha256(path)
     with pytest.raises(ValueError):
-        cli.prepare(record)
+        _prepare(record)
 
 
 def test_missing_inventory_entry_is_not_filled_or_called_empty(inputs, tmp_path):
@@ -77,31 +79,11 @@ def test_missing_inventory_entry_is_not_filled_or_called_empty(inputs, tmp_path)
     raw = json.loads(path.read_text())
     raw["snapshots"][0]["players"][0]["items"] = []
     path.write_text(json.dumps(raw))
-    record[2]["sha256"] = cli.sha256(path)
-    data = cli.prepare(record)
+    record[2]["sha256"] = batch.sha256(path)
+    data = _prepare(record)
     assert len(data.items) == 19
     assert data.heroes[0][-1] == "EXPORTED_ENTRIES_ONLY"
     assert not any(r[:4] == data.heroes[0][:4] for r in data.items)
-
-
-def test_manifests_include_original_references_and_deduplicate_batches(inputs, tmp_path):
-    one, _ = inputs(1)
-    two, _ = inputs(2)
-    p1, p2 = tmp_path / "output/first.json", tmp_path / "output/second.json"
-    p1.write_text(json.dumps(dict(matches=[dict(one, status="PASSED")])))
-    p2.write_text(json.dumps(dict(matches={
-        "1": dict(one, existing=True), "2": dict(two, existing=True),
-        "3": dict(match_id=3, status="PARSE_ERROR"),
-    })))
-    records, excluded, protected = cli.discover([p1, p2])
-    assert [r[0] for r in records] == [1, 2]
-    assert excluded == [dict(match_id=3, status="PARSE_ERROR")]
-    assert p1 in protected and tmp_path / one["dem_path"] in protected
-    doc = json.loads(p2.read_text())
-    doc["matches"]["1"]["dem_sha256"] = "f" * 64
-    p2.write_text(json.dumps(doc))
-    with pytest.raises(ValueError, match="Conflicting"):
-        cli.discover([p1, p2])
 
 
 def seed_hero_parents(database, data):
@@ -150,7 +132,7 @@ def counts(database):
 
 def test_atomic_write_bulk_inserts_and_idempotence(inputs, database, monkeypatch):
     _, record = inputs()
-    data = cli.prepare(record)
+    data = _prepare(record)
     seed_hero_parents(database, data)
     database.execute(cli.SCHEMA.read_text())
     monkeypatch.setattr(cli, 'PAGE_SIZE', 7)
@@ -169,7 +151,7 @@ def test_atomic_write_bulk_inserts_and_idempotence(inputs, database, monkeypatch
 
 
 def test_inventory_error_rolls_back_heroes_and_preserves_previous_match(inputs, database):
-    first, second = cli.prepare(inputs(1)[1]), cli.prepare(inputs(2)[1])
+    first, second = _prepare(inputs(1)[1]), _prepare(inputs(2)[1])
     seed_hero_parents(database, first)
     seed_hero_parents(database, second)
     database.execute(cli.SCHEMA.read_text())
@@ -183,7 +165,7 @@ def test_inventory_error_rolls_back_heroes_and_preserves_previous_match(inputs, 
 
 
 def test_foreign_key_and_conflicting_values_are_not_overwritten(inputs, database):
-    data = cli.prepare(inputs()[1])
+    data = _prepare(inputs()[1])
     seed_hero_parents(database, data)
     database.execute(cli.SCHEMA.read_text())
     bad_items = [(*data.items[0][:2], 9999, *data.items[0][3:])]
@@ -199,18 +181,18 @@ def test_foreign_key_and_conflicting_values_are_not_overwritten(inputs, database
 
 def test_preflight_is_read_only_and_does_not_create_tables(inputs, database, tmp_path, monkeypatch):
     entry, record = inputs()
-    data = cli.prepare(record)
+    data = _prepare(record)
     seed_hero_parents(database, data)
     manifest = tmp_path / 'output/manifest.json'
     manifest.write_text(json.dumps(dict(matches=[entry])))
-    monkeypatch.setattr(cli, 'MANIFESTS', (manifest,))
+    monkeypatch.setattr(batch, 'MANIFESTS', (manifest,))
     database.events.clear()
-    assert cli.main([]) == 0
+    assert batch.main(['--channel', 'heroes']) == 0
     assert len(database.calls) == 1 and database.calls[0]['options'] == '-c default_transaction_read_only=on'
     assert all(text.startswith(('SELECT', 'SET TRANSACTION')) for text in database.events)
     assert database.execute("SELECT to_regclass(%s)", (cli.HERO_TABLE,)).fetchone() == (None,)
-    assert cli.main(['--apply','--limit','1']) == 0
+    assert batch.main(['--channel', 'heroes', '--apply','--limit','1']) == 0
     assert counts(database) == [20, 20]
-    assert cli.main(['--apply','--limit','1']) == 0
-    report = json.loads((tmp_path / 'output/postgres-hero-import/report.json').read_text())
-    assert report['matches'] == [dict(match_id=1,status='SKIPPED')]
+    assert batch.main(['--channel', 'heroes', '--apply','--limit','1']) == 0
+    report = json.loads((tmp_path / 'output/postgres-replay-import/report.json').read_text())
+    assert [(row['match_id'], row['status']) for row in report['matches']] == [('1', 'SKIPPED')]

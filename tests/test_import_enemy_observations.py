@@ -7,16 +7,18 @@ import psycopg
 import pytest
 
 from tests.history_test_helpers import load_postgres_schema, seed_match_parents
-from tests.test_import_replay_batch import sources as sources
+from tests.test_import_replay_batch import prepare_channel, sources as sources
+from tools import import_replay_batch as batch
 from tools import import_enemy_observations as cli
 from tools import import_hero_snapshots as heroes
 
 
+def _prepare(record):
+    return prepare_channel(record, "enemy")
+
+
 @pytest.fixture
-def inputs(sources, tmp_path, monkeypatch):
-    for module in (cli, heroes):
-        monkeypatch.setattr(module, 'ROOT', tmp_path)
-        monkeypatch.setattr(module, 'OUTPUT', tmp_path / 'output')
+def inputs(sources, tmp_path):
     def make(mid=1):
         entry = sources(mid)
         artifact = next(a for a in entry['artifacts'] if a['path'].endswith('/enemy_observations.csv'))
@@ -41,7 +43,7 @@ def inputs(sources, tmp_path, monkeypatch):
             if key == ('RADIANT', '6') and row['replay_tick'] != '1000':
                 row.update(visibility_state='UNKNOWN', current_position_status='UNKNOWN')
         write_rows(path, rows)
-        artifact['sha256'] = heroes.sha256(path)
+        artifact['sha256'] = batch.sha256(path)
         return entry, (mid, entry['dem_sha256'], artifact)
     return make
 
@@ -59,11 +61,11 @@ def change(record, root, mutate):
         rows = list(csv.DictReader(f))
     mutate(rows)
     write_rows(path, rows)
-    record[2]['sha256'] = heroes.sha256(path)
+    record[2]['sha256'] = batch.sha256(path)
 
 
 def test_observer_isolation_exact_decimal_null_and_last_seen(inputs):
-    data = cli.prepare(inputs()[1])
+    data = _prepare(inputs()[1])
     rows = [dict(zip(cli.COLUMNS, row, strict=True)) for row in data.rows]
     assert len(rows) == 20 and len(data.frames) == 4 and len(data.roster) == 10
     first, hidden = [r for r in rows if r['pov_team'] == 'RADIANT' and r['enemy_player_slot'] == 5]
@@ -130,32 +132,21 @@ def test_invalid_or_leaking_rows_are_rejected(inputs, tmp_path, damage):
                     row['replay_tick'] = '999'
     change(record, tmp_path, mutate)
     with pytest.raises(ValueError):
-        cli.prepare(record)
+        _prepare(record)
 
 
-def test_header_future_fields_hash_and_manifest_roles(inputs, tmp_path):
+def test_header_future_fields_and_hash(inputs, tmp_path):
     entry, record = inputs()
     path = tmp_path / record[2]['path']
     original = path.read_text()
     path.write_text(original.replace('last_seen_y', 'target'))
     with pytest.raises(ValueError, match='SHA'):
-        cli.prepare(record)
-    record[2]['sha256'] = heroes.sha256(path)
+        _prepare(record)
+    record[2]['sha256'] = batch.sha256(path)
     with pytest.raises(ValueError, match='schema'):
-        cli.prepare(record)
+        _prepare(record)
     path.write_text(original)
-    record[2]['sha256'] = heroes.sha256(path)
-    a, b = tmp_path / 'output/a.json', tmp_path / 'output/b.json'
-    a.write_text(json.dumps(dict(matches=[entry])))
-    b.write_text(json.dumps(dict(matches={'1': dict(entry, existing=True),
-        '2': dict(match_id=2, status='PARSE_ERROR')})))
-    records, excluded, protected = cli.discover((a, b))
-    assert records == [record] and path in protected and a in protected
-    assert excluded == [dict(match_id=2, status='PARSE_ERROR')]
-    entry['artifacts'] = [a for a in entry['artifacts'] if not a['path'].endswith('/enemy_observations.csv')]
-    b.write_text(json.dumps(dict(matches=[entry])))
-    with pytest.raises(ValueError, match='one enemy'):
-        cli.discover((b,))
+    record[2]['sha256'] = batch.sha256(path)
 
 
 @pytest.fixture
@@ -214,7 +205,7 @@ def old_rows(db):
 
 
 def test_bulk_insert_fk_decimal_idempotence_and_preservation(inputs, database, monkeypatch):
-    data = cli.prepare(inputs()[1])
+    data = _prepare(inputs()[1])
     seed(database, data)
     before = old_rows(database)
     database.execute(cli.SCHEMA.read_text())
@@ -239,7 +230,7 @@ def test_bulk_insert_fk_decimal_idempotence_and_preservation(inputs, database, m
 
 
 def test_late_page_error_rolls_back_current_match_but_preserves_previous(inputs, database, monkeypatch):
-    one, two = [cli.prepare(inputs(mid)[1]) for mid in (1,2)]
+    one, two = [_prepare(inputs(mid)[1]) for mid in (1,2)]
     seed(database,one)
     seed(database,two)
     database.execute(cli.SCHEMA.read_text())
@@ -254,7 +245,7 @@ def test_late_page_error_rolls_back_current_match_but_preserves_previous(inputs,
 
 @pytest.mark.parametrize('damage',['clock','aggregate','sha','roster'])
 def test_existing_parent_identity_and_both_time_tick_boundaries(inputs,database,damage):
-    data=cli.prepare(inputs()[1])
+    data=_prepare(inputs()[1])
     seed(database,data)
     if damage == 'clock':
         database.execute("UPDATE historical_match_spatial_frames SET actual_game_time_seconds='0.000200000000000000123456790' WHERE replay_tick=1000")
@@ -273,22 +264,22 @@ def test_read_only_preflight_limit_resume_and_protected_inputs(inputs,database,t
     for mid in (1,2):
         entry,record=inputs(mid)
         entries.append(entry)
-        seed(database,cli.prepare(record))
+        seed(database,_prepare(record))
     manifest=tmp_path/'output/manifest.json'
     manifest.write_text(json.dumps(dict(matches=entries)))
-    monkeypatch.setattr(cli,'MANIFESTS',(manifest,))
+    monkeypatch.setattr(batch,'MANIFESTS',(manifest,))
     before=old_rows(database)
     database.events.clear()
-    assert cli.main([])==0
+    assert batch.main(['--channel', 'enemy'])==0
     assert len(database.calls)==1 and database.calls[0]['options']=='-c default_transaction_read_only=on'
     assert all(q.startswith(('SELECT', 'SET TRANSACTION')) for q in database.events)
     assert database.execute('SELECT to_regclass(%s)', (cli.TABLE,)).fetchone() == (None,)
-    assert cli.main(['--apply','--limit','1'])==0
+    assert batch.main(['--channel', 'enemy', '--apply','--limit','1'])==0
     assert database.execute(f'SELECT count(*) FROM {cli.TABLE}').fetchone()[0]==20
-    assert cli.main(['--apply','--limit','1'])==0
-    assert cli.main(['--apply'])==0
-    report=json.loads((tmp_path/'output/postgres-enemy-import/report.json').read_text())
-    assert report['planned_missing']==0 and [m['status'] for m in report['matches']]==['SKIPPED','SKIPPED']
+    assert batch.main(['--channel', 'enemy', '--apply','--limit','1'])==0
+    assert batch.main(['--channel', 'enemy', '--apply'])==0
+    report=json.loads((tmp_path/'output/postgres-replay-import/report.json').read_text())
+    assert report['planned_missing']=={cli.TABLE: 0} and [m['status'] for m in report['matches']]==['SKIPPED','SKIPPED']
     assert before==old_rows(database)
     with pytest.raises(SystemExit):
-        cli.main(['--report',str(tmp_path/entries[0]['artifacts'][0]['path'])])
+        batch.main(['--channel', 'enemy', '--report',str(tmp_path/entries[0]['artifacts'][0]['path'])])

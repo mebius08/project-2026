@@ -13,7 +13,7 @@ from psycopg import sql
 
 from app.replay_pov_alignment import TEAMS, _integer
 from app.storage.postgres import postgres_connection_options_from_env
-from tools.import_compact_matches import ROOT, SOURCE
+from tools.import_compact_economy import ROOT, SOURCE
 
 
 INPUT_PATH = ROOT / "tools/replay_probe/output/pov-deaths-oof-four-matches.csv"

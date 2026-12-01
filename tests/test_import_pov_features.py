@@ -1,13 +1,7 @@
-from collections import Counter
 import csv
-from hashlib import sha256
-from unittest.mock import MagicMock
 
-import psycopg
 import pytest
 
-from app.storage.postgres import CONNECTION_ENV
-from tests.history_test_helpers import seed_match_parents
 from tools import import_pov_features as importer
 
 
@@ -18,19 +12,10 @@ def write_csv(path, rows, columns=importer.TEAM_COLUMNS):
         writer.writerows(rows)
 
 
-@pytest.fixture(autouse=True)
-def no_real_postgres(monkeypatch):
-    connect = MagicMock(side_effect=AssertionError("Real PostgreSQL is forbidden"))
-    monkeypatch.setattr(psycopg, "connect", connect)
-    for name in CONNECTION_ENV.values():
-        monkeypatch.delenv(name, raising=False)
-    return connect
-
-
 @pytest.fixture
-def inputs(tmp_path, monkeypatch):
+def inputs(tmp_path):
     rows = []
-    for mid, count in importer.EXPECTED_ROWS.items():
+    for mid, count in ((1, 4),):
         for frame in range(count // 2):
             for team in importer.TEAMS:
                 row = dict(
@@ -65,97 +50,17 @@ def inputs(tmp_path, monkeypatch):
                 rows.append(row)
     path = tmp_path / "pov-features.csv"
     write_csv(path, rows)
-    monkeypatch.setattr(importer, "INPUT_PATH", path)
     return path, rows
 
 
-@pytest.fixture
-def destination(postgres_db):
-    seed_match_parents(postgres_db, importer.SOURCE, importer.EXPECTED_ROWS)
-    return postgres_db
-
-
-def test_dry_run_copies_exact_team_frames_values_and_nulls(inputs, no_real_postgres, capsys):
-    path, raw = inputs
-    digest = sha256(path.read_bytes()).hexdigest()
-    rows = importer.build_pov_rows(path)
-    assert len(rows) == 2242
-    assert Counter(int(row["source_match_id"]) for row in rows) == importer.EXPECTED_ROWS
-    source = {(r["match_id"], int(r["replay_tick"]), r["pov_team"]): r for r in raw}
-    for row in rows:
-        original = source[row["source_match_id"], row["replay_tick"], row["pov_team"]]
-        assert row["source"] == "replay_clarity"
-        assert row["replay_sha256"] == original["replay_sha256"]
-        assert row["actual_game_time_seconds"] == float(original["game_time_seconds"])
-        for name in importer.FEATURES:
-            expected = original[name]
-            expected = expected if name.endswith("_status") else (
-                None if expected == "" else float(expected)
-            )
-            assert row[name] == expected
-        assert set(row) == set(importer.COLUMNS)
-    assert any(r["actual_game_time_seconds"] == 10.0334 for r in rows)
-    assert any(r["visible_enemy_count"] == 3 and r["visible_enemy_with_position_count"] == 0
-               and r["nearest_visible_enemy_distance"] is None for r in rows)
-    assert importer.main([]) == 0
-    assert "DRY RUN: 2242 historical POV rows ready" in capsys.readouterr().out
-    no_real_postgres.assert_not_called()
-    assert sha256(path.read_bytes()).hexdigest() == digest
-
-
-def test_apply_is_idempotent_and_preserves_nulls_and_catalog(inputs, destination, capsys):
+def test_pov_preserves_observed_zero_and_unknown_positions(inputs):
     path, _ = inputs
-    expected = {tuple(row[name] for name in importer.COLUMNS)
-                for row in importer.build_pov_rows(path)}
-    assert importer.main(["--csv-path", str(path), "--apply"]) == 0
-    assert "inserted=2242, skipped=0" in capsys.readouterr().out
-    assert importer.main(["--apply"]) == 0
-    assert "inserted=0, skipped=2242" in capsys.readouterr().out
-    rows = destination.execute(
-        "SELECT " + ", ".join(importer.COLUMNS) + " FROM historical_match_pov_snapshots"
-    ).fetchall()
-    assert set(rows) == expected
-    assert destination.execute("SELECT COUNT(*) FROM historical_matches").fetchone()[0] == 4
-
-
-def test_missing_parent_rolls_back_rows_and_new_table(inputs, destination, capsys):
-    destination.execute("DELETE FROM historical_matches WHERE source_match_id = '8960991322'")
-    assert importer.main(["--apply"]) == 1
-    assert "foreign key constraint" in capsys.readouterr().err
-    assert destination.execute(
-        "SELECT to_regclass('historical_match_pov_snapshots')"
-    ).fetchone() == (None,)
-
-
-@pytest.mark.parametrize(("column", "value"), [
-    ("visible_enemy_count", 4), ("replay_sha256", "b" * 64),
-    ("actual_game_time_seconds", 0.0001),
-    ("nearest_visible_enemy_distance", 999),
-])
-def test_conflict_never_overwrites_data_and_rolls_back_gap_fills(
-    inputs, destination, capsys, column, value
-):
-    assert importer.main(["--apply"]) == 0
-    capsys.readouterr()
-    # visible=4 remains consistent with hidden=1 for this deliberately conflicting row.
-    if column == "visible_enemy_count":
-        destination.execute(
-            "UPDATE historical_match_pov_snapshots SET hidden_enemy_count=1 "
-            "WHERE source_match_id='8960991322' AND replay_tick=1000 AND pov_team='RADIANT'"
-        )
-    destination.execute(
-        f"UPDATE historical_match_pov_snapshots SET {column}=%s "
-        "WHERE source_match_id='8960991322' AND replay_tick=1000 AND pov_team='RADIANT'",
-        (value,),
-    )
-    destination.execute(
-        "DELETE FROM historical_match_pov_snapshots "
-        "WHERE source_match_id='8960991322' AND replay_tick=1300"
-    )
-    before = destination.execute("SELECT * FROM historical_match_pov_snapshots ORDER BY source, source_match_id, replay_tick, pov_team").fetchall()
-    assert importer.main(["--apply"]) == 1
-    assert "conflict with the source CSV" in capsys.readouterr().err
-    assert destination.execute("SELECT * FROM historical_match_pov_snapshots ORDER BY source, source_match_id, replay_tick, pov_team").fetchall() == before
+    with path.open(newline="") as stream:
+        first, _, later, _ = importer.build_pov_rows(stream, match_id=1, expected_count=4)
+    assert first["own_team_spread"] == first["nearest_visible_enemy_distance"] == 0
+    assert later["actual_game_time_seconds"] == 10.0334
+    assert later["visible_enemy_count"] == 3 and later["visible_enemy_with_position_count"] == 0
+    assert later["own_team_spread"] is later["nearest_visible_enemy_distance"] is None
 
 
 @pytest.mark.parametrize("problem", [
@@ -164,9 +69,7 @@ def test_conflict_never_overwrites_data_and_rolls_back_gap_fills(
     "null_count", "position_exceeds_flags", "null_with_ok", "nan", "wrong_status",
     "global_column", "future_column",
 ])
-def test_invalid_or_incomplete_source_fails_before_connection(
-    inputs, no_real_postgres, capsys, problem
-):
+def test_invalid_or_incomplete_source_is_rejected(inputs, problem):
     path, rows = inputs
     columns = importer.TEAM_COLUMNS
     if problem == "empty":
@@ -205,6 +108,5 @@ def test_invalid_or_incomplete_source_fails_before_connection(
         columns = (*columns, extra)
         rows = [dict(row, **{extra: "1"}) for row in rows]
     write_csv(path, rows, columns)
-    assert importer.main(["--apply"]) == 1
-    assert "POV import failed:" in capsys.readouterr().err
-    no_real_postgres.assert_not_called()
+    with path.open(newline="") as stream, pytest.raises(ValueError):
+        importer.build_pov_rows(stream, match_id=1, expected_count=4)

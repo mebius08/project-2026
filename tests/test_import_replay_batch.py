@@ -2,18 +2,35 @@ from dataclasses import replace
 from datetime import datetime, timezone, timedelta
 import csv
 import json
+from pathlib import Path
+import subprocess
+import sys
 
 import psycopg
 import pytest
 
 from app.replay_pov_features import extract_pov_features
-from tests.history_test_helpers import load_postgres_schema
-from tests.test_import_compact_economy import compact_fixture
+from tests.history_test_helpers import compact_fixture, load_postgres_schema
 from tests.test_replay_pov_features import _inputs
 from tools import import_replay_batch as cli
 
 
+def test_replay_entry_points_do_not_load_sqlite_storage():
+    subprocess.run(
+        [sys.executable, "-B", "-c", """
+import sys
+import app.cli
+import tools.import_replay_batch
+
+for name in ("sqlite3", "_sqlite3"):
+    assert name not in sys.modules, name
+"""],
+        check=True,
+    )
+
+
 AT = datetime(2026, 10, 26, tzinfo=timezone.utc)
+PER_MATCH_COUNTS = [1, 2, 4, 20, 0, 2, 20, 20]
 
 
 @pytest.fixture
@@ -35,6 +52,7 @@ def sources(tmp_path, monkeypatch):
         for doc in (spatial, visibility):
             doc.update(match_id=mid, replay_sha256=sha,
                        **{k: compact[k] for k in clocks})
+        spatial["coordinate_system"]["units"] = "Source 2 world units"
         metadata = dict(match_id=mid, leagueid=19719, start_time=1780000000,
                         duration=65, radiant_team_id=101, dire_team_id=202,
                         radiant_win=True, series_id=123,
@@ -53,6 +71,13 @@ def sources(tmp_path, monkeypatch):
                     artifacts=[dict(path=str(p.relative_to(tmp_path)), sha256=cli.sha256(p))
                                for p in files])
     return make
+
+
+def prepare_channel(record, channel):
+    mid, sha, *artifacts = record
+    entry = dict(match_id=mid, league_id=19719, dem_path=cli.OUTPUT / str(mid) / f"{mid}.dem",
+                 dem_sha256=sha, artifacts=artifacts)
+    return getattr(cli.prepare(entry, AT, channel=channel), channel)
 
 
 def manifest(path, entries):
@@ -78,10 +103,19 @@ def test_manifest_status_filter_and_identity_conflicts(sources, tmp_path):
         cli.discover([first, second])
 
 
-def test_prepare_preserves_actual_time_null_and_original_sources(sources, tmp_path):
+def test_prepare_preserves_actual_time_null_and_original_sources(sources, tmp_path, monkeypatch):
     entry = sources(1)
     hashes = {a["path"]: a["sha256"] for a in entry["artifacts"]}
+    reads = []
+    read_bytes = Path.read_bytes
+
+    def record_read(path):
+        reads.append(path)
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", record_read)
     bundle = cli.prepare(entry, AT)
+    assert len(reads) == len(set(reads)) == 6
     assert bundle.match.source_match_id == "1"
     assert bundle.match.team_a_name == "RAD" and bundle.match.winner_side == "team_a"
     assert bundle.match.ended_at is None and bundle.match.best_of is None
@@ -95,6 +129,17 @@ def test_prepare_preserves_actual_time_null_and_original_sources(sources, tmp_pa
     assert bundle.retained["spatial_snapshots"] == 2
     assert bundle.retained["enemy_observation_rows"] == 20
     assert all(cli.sha256(tmp_path / path) == digest for path, digest in hashes.items())
+
+
+def test_selected_channel_ignores_unneeded_artifacts_but_checks_its_own_sha(sources, tmp_path):
+    entry = sources(1)
+    (tmp_path / "output/1/pov/enemy_observations.csv").unlink()
+    assert len(cli.prepare(entry, AT, channel="heroes").heroes.heroes) == 20
+    with pytest.raises(ValueError, match="enemy_observations.csv"):
+        cli.prepare(entry, AT)
+    (tmp_path / "output/1/1.compact.json").write_text("{}")
+    with pytest.raises(ValueError, match="Artifact SHA mismatch"):
+        cli.prepare(entry, AT, channel="heroes")
 
 
 @pytest.mark.parametrize("damage", ["sha", "match", "sidecar", "pov"])
@@ -145,38 +190,52 @@ def test_different_source_durations_are_diagnostic_not_invented_end_time(sources
     assert bundle.economy[-1]["actual_game_time_seconds"] == 60.0003
 
 
+@pytest.mark.parametrize(("field", "value", "message"), [
+    ("best_of", 2**40, "PostgreSQL INTEGER"),
+    ("winner_side", "unknown", "winner_side"),
+    ("started_at", datetime(2026, 1, 1), "timezone"),
+    ("status", "bad\x00text", "NUL"),
+])
+def test_invalid_catalog_values_fail_before_writing(sources, field, value, message):
+    match = cli.prepare(sources(1), AT, channel="core").match
+    with pytest.raises(ValueError, match=message):
+        cli.validate_matches([replace(match, **{field: value})])
+
+
 @pytest.fixture
 def database(postgres_db):
-    load_postgres_schema(postgres_db, "postgres_economy_schema.sql", "postgres_pov_schema.sql")
+    load_postgres_schema(postgres_db, "postgres_economy_schema.sql", "postgres_pov_schema.sql",
+                         "postgres_heroes_schema.sql", "postgres_spatial_schema.sql",
+                         "postgres_enemy_observations_schema.sql")
     postgres_db.events.clear()
     return postgres_db
 
 
 def counts(database):
     return [database.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            for table, _ in cli.TABLES]
+            for tables in cli.CHANNELS.values() for table in tables]
 
 
 def test_shared_transaction_and_idempotence_preserve_first_ingestion(sources, database):
     bundle = cli.prepare(sources(1), AT)
     inserted = cli.apply_bundle(database, bundle)
-    assert list(inserted.values()) == [1, 2, 4]
+    assert list(inserted.values()) == PER_MATCH_COUNTS
     repeat = replace(bundle, match=replace(bundle.match, ingested_at=AT + timedelta(days=1)))
-    assert list(cli.apply_bundle(database, repeat).values()) == [0, 0, 0]
-    assert counts(database) == [1, 2, 4]
+    assert list(cli.apply_bundle(database, repeat).values()) == [0] * 8
+    assert counts(database) == PER_MATCH_COUNTS
     assert not any("CREATE" in e for e in database.events)
     actual = database.execute("SELECT ingested_at FROM historical_matches").fetchone()[0]
     assert actual == AT
 
 
-def test_pov_failure_rolls_back_whole_match_and_preserves_previous(sources, database):
+def test_enemy_failure_rolls_back_every_channel_and_preserves_previous(sources, database):
     first, second = cli.prepare(sources(1), AT), cli.prepare(sources(2), AT)
     cli.apply_bundle(database, first)
-    database.execute("ALTER TABLE historical_match_pov_snapshots "
+    database.execute(f"ALTER TABLE {cli.enemy.TABLE} "
                      "ADD CONSTRAINT test_reject_match CHECK (source_match_id <> '2')")
     with pytest.raises(psycopg.IntegrityError):
         cli.apply_bundle(database, second)
-    assert counts(database) == [1, 2, 4]
+    assert counts(database) == PER_MATCH_COUNTS
     assert database.execute("SELECT source_match_id FROM historical_matches").fetchall() == [("1",)]
 
 
@@ -186,7 +245,7 @@ def test_conflicting_data_is_not_overwritten(sources, database):
     database.execute("UPDATE historical_match_economy_snapshots SET radiant_net_worth=99999")
     with pytest.raises(ValueError, match="conflict"):
         cli.apply_bundle(database, bundle)
-    assert counts(database) == [1, 2, 4]
+    assert counts(database) == PER_MATCH_COUNTS
     assert database.execute("SELECT MIN(radiant_net_worth) FROM historical_match_economy_snapshots").fetchone()[0] == 99999
 
 
@@ -200,8 +259,17 @@ def test_cli_preflight_is_database_read_only(sources, database, tmp_path, monkey
     calls = configure_main(monkeypatch, database, path)
     assert cli.main([]) == 0
     assert calls[0]["options"] == "-c default_transaction_read_only=on"
-    assert len(calls) == 1 and counts(database) == [0, 0, 0]
+    assert len(calls) == 1 and counts(database) == [0] * len(PER_MATCH_COUNTS)
     assert all(e.startswith(("SELECT", "SET TRANSACTION")) for e in database.events)
+
+
+def test_missing_channel_tables_are_created_only_on_apply(sources, postgres_db, tmp_path, monkeypatch):
+    path = manifest(tmp_path / "output/manifest.json", [sources(1)])
+    configure_main(monkeypatch, postgres_db, path)
+    assert cli.main([]) == 0
+    assert postgres_db.execute("SELECT to_regclass(%s)", (cli.enemy.TABLE,)).fetchone() == (None,)
+    assert cli.main(["--apply"]) == 0
+    assert counts(postgres_db) == PER_MATCH_COUNTS
 
 
 @pytest.mark.parametrize("destination", ["manifest", "compact", "dem"])
@@ -217,7 +285,7 @@ def test_report_never_overwrites_source_files(sources, database, tmp_path, monke
         cli.main(["--apply", "--report", str(target)])
     assert exc.value.code == 2
     assert target.read_bytes() == before
-    assert not calls and counts(database) == [0, 0, 0]
+    assert not calls and counts(database) == [0] * len(PER_MATCH_COUNTS)
 
 
 def test_cli_limit_resume_and_repeated_import(sources, database, tmp_path, monkeypatch):
@@ -225,7 +293,7 @@ def test_cli_limit_resume_and_repeated_import(sources, database, tmp_path, monke
     configure_main(monkeypatch, database, path)
     for _ in range(2):
         assert cli.main(["--apply", "--limit", "1"]) == 0
-    assert counts(database) == [2, 4, 8]
+    assert counts(database) == [2 * count for count in PER_MATCH_COUNTS]
     assert cli.main(["--apply"]) == 0
     report = json.loads((tmp_path / "output/postgres-replay-import/report.json").read_text())
     assert all(r["status"] == "SKIPPED" for r in report["matches"])
@@ -237,8 +305,28 @@ def test_cli_records_failure_but_commits_later_match(sources, database, tmp_path
     database.execute("ALTER TABLE historical_match_pov_snapshots "
                      "ADD CONSTRAINT test_reject_match CHECK (source_match_id <> '1')")
     assert cli.main(["--apply"]) == 1
-    assert counts(database) == [1, 2, 4]
+    assert counts(database) == PER_MATCH_COUNTS
     assert database.execute("SELECT source_match_id FROM historical_matches").fetchall() == [("2",)]
     report = json.loads((tmp_path / "output/postgres-replay-import/report.json").read_text())
     assert report["errors"][0]["match_id"] == "1"
     assert report["matches"][0]["match_id"] == "2"
+
+
+def test_early_match_recovers_core_with_local_metadata_then_other_channels(sources, database, tmp_path, monkeypatch):
+    entry = sources(1)
+    entry["existing"] = True
+    entry["artifacts"] = [a for a in entry["artifacts"]
+                          if not a["path"].endswith(("opendota.json", cli.VISIBILITY, ".dem"))]
+    dem = tmp_path / "local-data/replays/1.dem"
+    dem.parent.mkdir(parents=True)
+    (tmp_path / entry["dem_path"]).rename(dem)
+    entry["dem_path"] = str(dem.relative_to(tmp_path))
+    selection = tmp_path / "output/selection.json"
+    selection.write_text(json.dumps({"selected": json.loads((tmp_path / "output/1/opendota.json").read_text())}))
+    path = manifest(tmp_path / "output/manifest.json", [entry])
+    configure_main(monkeypatch, database, path)
+    assert cli.main(["--apply", "--match-id", "1", "--channel", "core"]) == 1
+    assert cli.main(["--apply", "--match-id", "1", "--channel", "core", "--metadata", str(selection)]) == 0
+    assert counts(database) == PER_MATCH_COUNTS[:3] + [0] * 5
+    assert cli.main(["--apply", "--match-id", "1"]) == 0
+    assert counts(database) == PER_MATCH_COUNTS

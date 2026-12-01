@@ -89,7 +89,7 @@ ids = [k for k, v in state['matches'].items() if v['status'] == 'PARSE_OK']
 rows = [dict(match_id=k, status=('SKIPPED' if k in known else 'IMPORTED') if apply else 'COMPATIBLE') for k in ids]
 errors = ['mock integrity error'] if failure == 'integrity' else []
 report.write_text(json.dumps(dict(matches=rows, compatible_matches=len(rows), errors=errors)))
-if failure == 'import' and module == 'tools.import_hero_snapshots' and apply: sys.exit(7)
+if failure == 'import' and module == 'tools.import_replay_batch' and apply: sys.exit(7)
 if apply: saved.write_text(json.dumps(ids))
 '''
 SLEEP = r'''
@@ -111,8 +111,7 @@ def runner(tmp_path):
     output = root / "tools/replay_probe/output/target-replays"
     output.mkdir(parents=True)
     shutil.copyfile(SCRIPT, root / "tools/run_ingestion_batches.sh")
-    for module in ("ingest_target_replays", "import_replay_batch", "import_hero_snapshots",
-                   "import_spatial_snapshots", "import_enemy_observations"):
+    for module in ("ingest_target_replays", "import_replay_batch"):
         (root / f"tools/{module}.py").touch()
     (output / "manifest.json").write_text(json.dumps(dict(
         as_of=1792979573, stop_reason="LIMIT_REACHED",
@@ -164,7 +163,7 @@ def test_download_breaker_imports_then_cools_down_then_checks_next_batch(runner)
     pause = next(i for i, e in enumerate(all_events) if e["kind"] == "sleep")
     ingests = [i for i, e in enumerate(all_events) if e.get("module") == "tools.ingest_target_replays"]
     applies = [i for i, e in enumerate(all_events)
-               if e.get("module") == "tools.import_enemy_observations" and "--apply" in e["flags"]]
+               if e.get("module") == "tools.import_replay_batch" and "--apply" in e["flags"]]
     assert applies[0] < pause < ingests[1] < applies[1]
     assert any(e["kind"] == "preflight" for e in all_events[pause + 1:ingests[1]])
     assert len(events(root, "preflight")) == 2 and len(events(root, "sleep")) == 1
@@ -176,7 +175,7 @@ def test_non_download_breakers_never_auto_resume(runner, stop):
     code, out = finish(start([dict(stop=stop, new=1)]))
     assert code == 1 and "fully_imported_new=1; download_stops=0" in out
     assert not events(root, "sleep") and len(events(root, "preflight")) == 1
-    assert len(events(root, "cli")) == 9  # Ingest + four preflight/apply pairs.
+    assert len(events(root, "cli")) == 2  # Ingest and one combined import.
 
 
 def test_three_empty_network_batches_stop_with_prolonged_source_outage(runner):
@@ -210,7 +209,8 @@ def test_database_import_and_integrity_failures_do_not_wait_or_resume(runner, fa
     code, _ = finish(start([dict(stop="network", new=1)], failure=failure))
     assert code == 1 and not events(root, "sleep")
     assert len(events(root, "preflight")) == 1
-    assert not any(e.get("module") == "tools.import_spatial_snapshots" for e in events(root, "cli"))
+    imports = [e for e in events(root, "cli") if e.get("module") == "tools.import_replay_batch"]
+    assert len(imports) == (0 if failure == "db" else 1)
 
 
 @pytest.mark.parametrize("batches", [1, 2])
