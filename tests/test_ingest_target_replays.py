@@ -100,8 +100,8 @@ def test_invalid_disk_limits_are_rejected(value):
         cli.gib_to_bytes(value)
 
 
-@pytest.mark.parametrize("flag", [None, "--min-free-gib", "--min-free-gb"])
-def test_cli_default_and_legacy_alias_keep_40_binary_gib(tmp_path, monkeypatch, flag):
+@pytest.mark.parametrize("flag", [None, "--min-free-gib"])
+def test_cli_default_and_explicit_limit_keep_40_binary_gib(tmp_path, monkeypatch, flag):
     monkeypatch.setattr(cli, "OUTPUT", tmp_path)
     monkeypatch.setattr(cli, "postgres_connection_options_from_env", lambda: {})
     monkeypatch.setattr(cli.psycopg, "connect", lambda **kwargs: nullcontext(None))

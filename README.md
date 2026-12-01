@@ -8,12 +8,8 @@ the match archive, economy and team observations from PostgreSQL.
 The course requirements and submission map are in
 [Practices L2-L6](docs/university-practices.md).
 
-The research goal is to forecast short-horizon game state and win probability
-for a selected professional map as new observations arrive. A forecast needs
-observation and prediction timestamps, a model identity and a measure of
-uncertainty and data quality. The historical training allowlist does not define
-LIVE eligibility; that depends on source coverage and model applicability.
-Current adapters have limited LIVE coverage.
+The repository includes replay-state experiments and a prototype for building
+one historical Radiant-win training row. LIVE adapters have limited coverage.
 
 ## Quick Start
 
@@ -22,63 +18,31 @@ To run the web app directly against a PostgreSQL instance reachable from your ho
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-web-dev.txt
+source .venv/bin/activate
+python -m pip install -r requirements-web-dev.txt
 ```
 
 Export `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`, `POSTGRES_USER` and
 `POSTGRES_PASSWORD` for that instance, then start the web app:
 
 ```bash
-.venv/bin/python app.py --reload
+python app.py --reload
 ```
 
 Open http://127.0.0.1:5001/ or the server-rendered
 http://127.0.0.1:5001/archive?team=Spirit&limit=20. The launcher uses the
 environment of the current shell. Compose's database port is internal to Docker.
 
-Install the full project in a Python environment for replay processing and ML:
+Install the extra libraries for replay processing, ML and tests into the same environment:
 
 ```bash
-python -m pip install -e '.[dev]'
+python -m pip install -e '.[replay,ml,dev]'
 python -m app.cli --help
 ```
 
-`pyproject.toml` defines the full installation. The web requirements keep
-the Docker image and course CI free of replay and ML libraries.
-
-```bash
-.venv/bin/python -m ruff check .
-.venv/bin/python -m pytest -q tests/test_check_api.py \
-  tests/test_postgres_api.py tests/test_course_web.py tests/test_text_utils.py \
-  tests/test_prices.py tests/test_stats.py tests/test_app.py
-```
-
-`tests/test_app.py` runs HTTP checks when `DOTA_TEST_BASE_URL` is set.
-See [the L6 guide](docs/university-practices.md#l6-test-the-running-docker-application)
-for a Compose smoke test with an isolated PostgreSQL.
-
-## Run for development
-
-With the [Compose configuration](#postgresql-with-docker-compose) set up:
-
-```bash
-docker compose up -d --wait db
-docker compose build web
-docker compose run --rm -p 127.0.0.1:8001:5001 \
-  --volume "$PWD/app:/srv/app/app:ro" \
-  --volume "$PWD/app.py:/srv/app/app.py:ro" \
-  web python app.py --host 0.0.0.0 --reload
-```
-
-Open http://127.0.0.1:8001/. This server reads the same PostgreSQL archive as the
-regular Compose web service. Python changes reload the server. Refresh the page
-to see template and asset changes.
-
-The `/` handler passes the project name and description to
-`app/templates/index.html`. Bootstrap 5.3.8 loads before the project's
-`/static/css/style.css`; the local SVG mascot is served from `/static/img/`.
-`/archive` renders existing matches with Jinja `{% for %}` and supports escaped
-team search plus validated `limit=1..200`.
+`requirements-web.txt` supplies the package and Docker image with the same
+pinned web runtime. Install `.[replay]` for the import/export tools and use
+`.[ml]` for the model dependencies. The `dev` extra adds pytest and Ruff.
 
 ### User features and routes
 
@@ -167,6 +131,28 @@ docker compose logs web db
 docker compose down
 ```
 
+## Replay corpus
+
+Run the tools from the repository root with the `replay` extra installed and
+the five `POSTGRES_*` variables exported for a PostgreSQL reachable from your
+shell. Compose keeps `db:5432` on its internal network. Replay parsing also
+requires the local Clarity setup in the [replay probe guide](tools/replay_probe/README.md).
+
+Use the same window for discovery, the allowlist check and ingestion. For the
+existing checkpoint, keep its configured `--as-of`:
+
+```bash
+AS_OF=2026-10-26T01:52:53Z
+python -m tools.discover_pro_matches --as-of "$AS_OF" --apply
+python -m tools.select_target_matches --as-of "$AS_OF"
+python -m tools.ingest_target_replays --as-of "$AS_OF" --limit 5
+python -m tools.ingest_target_replays --as-of "$AS_OF" --limit 5 --run
+```
+
+Discovery reads OpenDota and adds catalog metadata. The selector checks the
+allowlisted targets. Ingestion uses `--run` for download and parsing and resumes
+from its manifest. Its disk threshold is in binary GiB (`--min-free-gib`).
+
 ### Import manifest-confirmed replays
 
 Export the PostgreSQL connection variables for the existing database. The batch
@@ -199,10 +185,10 @@ the downstream channels. Current gold retains the component-completeness
 limitation. Missing positions and inventory observations retain their original
 semantics. GLOBAL and Team POV are stored separately.
 
-`bash tools/run_ingestion_batches.sh --run` performs download/parse and calls
-the importer once, including its preflight. Run the importer directly to resume
-database writes from the checkpoint without downloading. Its default report is
-`tools/replay_probe/output/postgres-replay-import/report.json`.
+`bash tools/run_ingestion_batches.sh --run` uses `../venv/bin/python` and the
+existing checkpoint to run bounded download, parse and import batches. Run the
+importer directly to resume database writes from the checkpoint. Its default
+report is `tools/replay_probe/output/postgres-replay-import/report.json`.
 
 ### Import experimental historical OOF death predictions
 
@@ -225,7 +211,7 @@ apply explicitly:
 python -m tools.import_death_predictions --apply
 ```
 
-The new `historical_match_death_predictions` table references the existing
+The `historical_match_death_predictions` table references the existing
 catalog through `(source, source_match_id)` with source `replay_clarity`.
 `game_time_seconds` is stored as NUMERIC from Decimal, without rounding or POV
 joins; float64 probabilities retain the exported model values. Every row stores
@@ -236,10 +222,8 @@ re-proves held-out training or LIVE availability.
 
 Table creation and inserts share one transaction. Identical repeats are skipped;
 conflicting values or frame sets fail with rollback, without overwriting existing
-predictions. Missing catalog parents fail the foreign key. Dry-run checks local
-CSV data only, not database parents. Failures return exit code 1. No existing
-tables, API or ML components are changed. For Compose, use the existing mounted
-tools procedure above and rebuild the image to include the new SQL file first.
+predictions. Missing catalog parents fail the foreign key. Dry-run checks the
+local CSV. PostgreSQL parent checks run during `--apply`.
 
 ## Tournament competitive stage model
 
@@ -282,8 +266,9 @@ supply player identities, drafts and patches. The historical analytics in
 and results, and lineup continuity with point-in-time selection and a 45-day
 half-life. Context is retrospective post-draft data.
 
-With `POSTGRES_*` set, check the first three targets or write the complete
-match-level dataset directly:
+`python -m tools.fetch_match_context` checks context cache coverage. Add
+`--run --limit 5` to fetch up to five missing OpenDota records. With the local
+cache and `POSTGRES_*` set, check three targets or write the complete dataset:
 
 ```bash
 python -m tools.export_historical_features --limit 3
@@ -315,6 +300,45 @@ for review. `tools.extract_snapshot_features` produces an optional diagnostic
 CSV from that JSONL. The row builder uses the same view projection and numeric
 formulas directly in memory.
 
-Importer database tests use a private temporary PostgreSQL cluster on a Unix
-socket. Tests that need the cluster skip when `initdb`, `pg_ctl` or `postgres`
-is absent from `PATH`.
+## Replay-state experiments
+
+The replay-state tools work with canonical compact trajectories, a separate
+contract from the one-row Radiant-win prototype. For example, with an existing
+`COMPACT` path and explicit `TRAIN_LEAGUE_ID` and `TEST_LEAGUE_ID` values:
+
+```bash
+WORK=local-data/replay-state-experiment
+python -m app.cli import-replay-trajectory --input "$COMPACT" --local-data-dir "$WORK/trajectories"
+python -m app.cli build-replay-trajectory-dataset --input-dir "$WORK/trajectories" --output-dir "$WORK/dataset"
+python -m app.cli build-replay-state-training-set --dataset-dir "$WORK/dataset" --output-dir "$WORK/training"
+python -m app.cli evaluate-replay-state-baseline --training-dir "$WORK/training" --output-dir "$WORK/baseline"
+python -m app.cli evaluate-replay-state-tournament-holdout --training-dir "$WORK/training" \
+  --trajectory-dir "$WORK/trajectories" --train-league-id "$TRAIN_LEAGUE_ID" \
+  --test-league-id "$TEST_LEAGUE_ID" --output-dir "$WORK/holdout"
+python -m app.cli build-replay-state-model --training-dir "$WORK/training" \
+  --trajectory-dir "$WORK/trajectories" --league-id "$TRAIN_LEAGUE_ID" --output-dir "$WORK/model"
+```
+
+Import the required distinct matches before building the dataset. Tournament
+holdout requires separate training and test tournaments in those trajectories.
+`score-replay-state-model` and `score-replay-state-history` score with an
+existing bundle. See `python -m app.cli --help` for the OpenDota LIVE and GSI
+entry points. `python -m tools.evaluate_pov_deaths --help` covers the separate
+four-match POV death experiment. The Radiant-win prototype supplies rows for
+future research. End-to-end winner training is outside its current scope.
+
+## Tests
+
+```bash
+python -m ruff check .
+python -m pytest -q tests/test_import_replay_batch.py \
+  tests/test_import_hero_snapshots.py tests/test_import_spatial_snapshots.py \
+  tests/test_import_enemy_observations.py tests/test_import_death_predictions.py \
+  tests/test_export_historical_features.py
+```
+
+The `postgres-tests` CI job runs these tests against a temporary PostgreSQL
+cluster on a private Unix socket. Locally, install PostgreSQL server tools and
+put `initdb`, `pg_ctl` and `postgres` in `PATH` to enable the same tests.
+See the [course guide](docs/university-practices.md#l6-test-the-running-docker-application)
+for the separate web and Docker HTTP checks.

@@ -7,28 +7,29 @@ name = "dota-betting-autopilot"
 version = "0.1.0"
 description = "Historical analytics and prediction research for professional Dota 2."
 requires-python = ">=3.11"
-dependencies = [
-    "catboost>=1.2.7",
-    "fastapi>=0.135.3",
-    "jinja2==3.1.6",
-    "numpy>=1.26.0",
-    "psycopg[binary]>=3.3.3",
-    "PyYAML>=6.0",
-    "scikit-learn>=1.5.0",
-    "uvicorn>=0.44.0",
-    "zstandard>=0.25.0",
-]
+dynamic = ["dependencies"]
 
 [project.optional-dependencies]
-dev = [
+replay = [
     "httpx>=0.28.1",
+    "PyYAML>=6.0",
+    "zstandard>=0.25.0",
+]
+ml = [
+    "catboost>=1.2.7",
+    "numpy>=1.26.0",
+    "scikit-learn>=1.5.0",
+]
+dev = [
     "pytest>=8.0",
     "ruff>=0.5",
 ]
 
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements-web.txt"]}
+
 [tool.setuptools.packages.find]
 include = ["app*"]
-exclude = ["tests*"]
 
 [tool.setuptools.package-data]
 "app" = ["web/*.html", "templates/*.html", "static/css/*.css", "static/img/*.svg"]

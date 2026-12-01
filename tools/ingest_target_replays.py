@@ -585,10 +585,9 @@ def main(argv=None):
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--output-dir", type=Path, default=OUTPUT / "target-replays")
     parser.add_argument("--run", action="store_true")
-    parser.add_argument("--min-free-gib", "--min-free-gb", dest="min_free_bytes",
+    parser.add_argument("--min-free-gib", dest="min_free_bytes",
                         type=gib_to_bytes, default=40 * GIB,
-                        help="Remaining binary GiB (2^30 bytes), default 40, plus 2 GiB working reserve. "
-                             "--min-free-gb is a legacy alias with the SAME GiB units.")
+                        help="Remaining binary GiB (2^30 bytes), default 40, plus 2 GiB working reserve.")
     args = parser.parse_args(argv)
     if args.limit <= 0:
         parser.error("--limit must be positive")

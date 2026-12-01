@@ -61,6 +61,35 @@ jobs:
         if: always()
         run: docker compose down
 
+  postgres-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+
+      - name: Install PostgreSQL server tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-16
+          echo /usr/lib/postgresql/16/bin >> "$GITHUB_PATH"
+
+      - name: Install importer and test dependencies
+        run: python -m pip install -r requirements-web-dev.txt '.[replay]'
+
+      - name: Test ingestion and feature export on a private PostgreSQL socket
+        run: |
+          for binary in initdb pg_ctl postgres; do command -v "$binary"; done
+          python -m pytest -q tests/test_import_replay_batch.py \
+            tests/test_import_hero_snapshots.py tests/test_import_spatial_snapshots.py \
+            tests/test_import_enemy_observations.py tests/test_import_death_predictions.py \
+            tests/test_export_historical_features.py
+
   publish:
     needs: web
     if: >-

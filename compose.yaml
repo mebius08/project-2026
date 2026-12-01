@@ -1,16 +1,19 @@
 name: dota-analytics
 
+x-postgres-env: &postgres-env
+  POSTGRES_DB: ${POSTGRES_DB:-dota_analytics}
+  POSTGRES_USER: ${POSTGRES_USER:-dota_analytics}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
 services:
   web:
     build: .
     ports:
       - "127.0.0.1:${DOTA_ANALYTICS_WEB_PORT:-8000}:5001"
     environment:
+      <<: *postgres-env
       POSTGRES_HOST: db
       POSTGRES_PORT: "5432"
-      POSTGRES_DB: ${POSTGRES_DB:-dota_analytics}
-      POSTGRES_USER: ${POSTGRES_USER:-dota_analytics}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     depends_on:
       db:
         condition: service_healthy
@@ -27,10 +30,7 @@ services:
 
   db:
     image: postgres:17-alpine
-    environment:
-      POSTGRES_DB: ${POSTGRES_DB:-dota_analytics}
-      POSTGRES_USER: ${POSTGRES_USER:-dota_analytics}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    environment: *postgres-env
     volumes:
       - postgres-data:/var/lib/postgresql/data
     healthcheck:

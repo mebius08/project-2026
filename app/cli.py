@@ -366,65 +366,24 @@ def create_parser(
         help="Replay state history response JSON path.",
     )
 
-    ingest_live_state_snapshot_parser = subparsers.add_parser(
-        "ingest-live-state-snapshot",
-        help="Persist one normalized live state and emit the current raw signal.",
-    )
-    ingest_live_state_snapshot_parser.set_defaults(_handler=_ingest_live_state_snapshot_command)
-    ingest_live_state_snapshot_parser.add_argument(
-        "--model-dir",
-        type=Path,
-        required=True,
-        help="Directory containing the replay state model bundle.",
-    )
-    ingest_live_state_snapshot_parser.add_argument(
-        "--state-dir",
-        type=Path,
-        required=True,
-        help="Directory containing deterministic per-match live state history.",
-    )
-    ingest_live_state_snapshot_parser.add_argument(
-        "--input",
-        type=Path,
-        required=True,
-        help="Single normalized live state snapshot request JSON path.",
-    )
-    ingest_live_state_snapshot_parser.add_argument(
-        "--output",
-        type=Path,
-        required=True,
-        help="Current live state signal response JSON path.",
-    )
-
-    ingest_dota_gsi_payload_parser = subparsers.add_parser(
-        "ingest-dota-gsi-payload",
-        help="Normalize and ingest one sanitized Dota spectator GSI payload.",
-    )
-    ingest_dota_gsi_payload_parser.set_defaults(_handler=_ingest_dota_gsi_payload_command)
-    ingest_dota_gsi_payload_parser.add_argument(
-        "--model-dir",
-        type=Path,
-        required=True,
-        help="Directory containing the replay state model bundle.",
-    )
-    ingest_dota_gsi_payload_parser.add_argument(
-        "--state-dir",
-        type=Path,
-        required=True,
-        help="Directory containing deterministic per-match live state history.",
-    )
-    ingest_dota_gsi_payload_parser.add_argument(
-        "--input",
-        type=Path,
-        required=True,
-        help="Single sanitized Dota spectator GSI payload JSON path.",
-    )
-    ingest_dota_gsi_payload_parser.add_argument(
-        "--output",
-        type=Path,
-        required=True,
-        help="Current live state signal response JSON path.",
-    )
+    for command, summary, input_help in (
+        ("ingest-live-state-snapshot", "Persist one normalized live state and emit the current raw signal.",
+         "Single normalized live state snapshot request JSON path."),
+        ("ingest-dota-gsi-payload", "Normalize and ingest one sanitized Dota spectator GSI payload.",
+         "Single sanitized Dota spectator GSI payload JSON path."),
+    ):
+        ingest_parser = subparsers.add_parser(command, help=summary)
+        ingest_parser.set_defaults(_handler=_ingest_live_state_command)
+        ingest_parser.add_argument(
+            "--model-dir", type=Path, required=True, help="Directory containing the replay state model bundle.",
+        )
+        ingest_parser.add_argument(
+            "--state-dir", type=Path, required=True, help="Directory containing deterministic per-match live state history.",
+        )
+        ingest_parser.add_argument("--input", type=Path, required=True, help=input_help)
+        ingest_parser.add_argument(
+            "--output", type=Path, required=True, help="Current live state signal response JSON path.",
+        )
 
     run_dota_gsi_live_parser = subparsers.add_parser(
         "run-dota-gsi-live",
@@ -878,53 +837,23 @@ def _score_replay_state_history_command(args: Namespace) -> int:
     return 0
 
 
-def _ingest_live_state_snapshot_command(args: Namespace) -> int:
-    from app.live_state_signal import LiveStateSignalError
-    from app.live_state_signal import ingest_live_state_snapshot
+def _ingest_live_state_command(args: Namespace) -> int:
+    from app.live_state_signal import LiveStateSignalError, ingest_live_state_snapshot
     from app.replay_state_history import ReplayStateHistoryError
     from app.replay_state_model import ReplayStateModelError
 
+    ingest = ingest_live_state_snapshot
+    errors = (LiveStateSignalError, ReplayStateHistoryError, ReplayStateModelError)
+    if args.command == "ingest-dota-gsi-payload":
+        from app.dota_gsi_live import DotaGSILiveError, ingest_dota_gsi_payload
+
+        ingest = ingest_dota_gsi_payload
+        errors += (DotaGSILiveError,)
     try:
-        result = ingest_live_state_snapshot(
-            args.model_dir,
-            args.state_dir,
-            args.input,
-            args.output,
-        )
-    except (
-        LiveStateSignalError,
-        ReplayStateHistoryError,
-        ReplayStateModelError,
-    ) as exc:
+        result = ingest(args.model_dir, args.state_dir, args.input, args.output)
+    except errors as exc:
         print(f"REJECTED {exc}", file=sys.stderr)
         return 1
-
-    print(result.status)
-    return 0
-
-
-def _ingest_dota_gsi_payload_command(args: Namespace) -> int:
-    from app.dota_gsi_live import DotaGSILiveError, ingest_dota_gsi_payload
-    from app.live_state_signal import LiveStateSignalError
-    from app.replay_state_history import ReplayStateHistoryError
-    from app.replay_state_model import ReplayStateModelError
-
-    try:
-        result = ingest_dota_gsi_payload(
-            args.model_dir,
-            args.state_dir,
-            args.input,
-            args.output,
-        )
-    except (
-        DotaGSILiveError,
-        LiveStateSignalError,
-        ReplayStateHistoryError,
-        ReplayStateModelError,
-    ) as exc:
-        print(f"REJECTED {exc}", file=sys.stderr)
-        return 1
-
     print(result.status)
     return 0
 
