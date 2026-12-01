@@ -61,8 +61,23 @@ def _outside_result_buffer(end, cutoff, buffer_seconds):
     return end + buffer_seconds < cutoff
 
 
-def _historical_results(target, history, *, buffer_seconds=DEFAULT_BUFFER_SECONDS):
-    """Validate catalog identity and time before making a past outcome usable."""
+def _check_catalog_context(row, context):
+    match_id = row["match_id"]
+    if context["match_id"] != match_id:
+        raise ValueError(f"OpenDota context match_id mismatch: {match_id}")
+    for field in ("start_time", "radiant_team_id", "dire_team_id"):
+        observed = _positive(context[field], field)
+        if observed is not None and observed != row[field]:
+            raise ValueError(f"OpenDota context {field} mismatch: {match_id}")
+
+
+def _historical_results(
+    target, history, *, buffer_seconds=DEFAULT_BUFFER_SECONDS, include_unresolved=False,
+):
+    """Validate catalog identity and time before admitting a historical map.
+
+    Participation and lineup callers can include maps with an unresolved result.
+    """
     if type(buffer_seconds) is not int or buffer_seconds <= 0:
         raise ValueError("Time buffer must be positive seconds")
     if not isinstance(target, Mapping):
@@ -138,10 +153,10 @@ def _historical_results(target, history, *, buffer_seconds=DEFAULT_BUFFER_SECOND
         if radiant == dire:
             raise ValueError(f"Identical opposing team IDs in match {mid}.")
         won = row["radiant_win"]
-        if won is None:
+        if won is None and not include_unresolved:
             excluded["unknown_result"] += 1
             continue
-        if type(won) is not bool:
+        if won is not None and type(won) is not bool:
             raise ValueError(f"radiant_win must be boolean or NULL in match {mid}.")
         weight = math.exp2(-(current["start_time"] - end) / HALF_LIFE_SECONDS)
         results.append((row, weight))

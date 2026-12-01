@@ -7,7 +7,7 @@ from itertools import combinations, product
 
 from app.analytics.historical_match_context import PROVENANCE
 from app.analytics.historical_team_performance import (
-    DEFAULT_BUFFER_SECONDS, HALF_LIFE_DAYS, _historical_results, _positive,
+    DEFAULT_BUFFER_SECONDS, HALF_LIFE_DAYS, _check_catalog_context, _historical_results,
 )
 
 
@@ -105,12 +105,7 @@ def build_historical_draft_statistics(
             draft_counts["missing_context"] += 1
             continue
         picks = _context_picks(context)
-        if context["match_id"] != match_id:
-            raise ValueError(f"Draft context match_id mismatch: {match_id}")
-        for field in ("start_time", "radiant_team_id", "dire_team_id"):
-            observed = _positive(context[field], field)
-            if observed is not None and observed != row[field]:
-                raise ValueError(f"Draft context {field} mismatch: {match_id}")
+        _check_catalog_context(row, context)
         if picks is None:
             draft_counts["incomplete_draft"] += 1
             continue

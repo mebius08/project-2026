@@ -39,6 +39,13 @@ def _counts(weights, key, start_time):
     return len(values), math.fsum(values), "OBSERVED" if values else "NO_OBSERVED_HISTORY"
 
 
+def _record_player_weight(player_weights, hero_weights, account, hero, weight):
+    if account is not None:
+        player_weights[account].append(weight)
+        if hero is not None:
+            hero_weights[account, hero].append(weight)
+
+
 def build_historical_experience(
     match_id: int | str, history_match_ids: Iterable[int | str], *,
     cache_dir: str | Path = DEFAULT_CACHE_DIR,
@@ -93,10 +100,7 @@ def build_historical_experience(
             account, hero = player["account_id"], player["hero_id"]
             unknown["account_id"] += account is None
             unknown["hero_id"] += hero is None
-            if account is not None:
-                player_weights[account].append(weight)
-                if hero is not None:
-                    hero_weights[account, hero].append(weight)
+            _record_player_weight(player_weights, hero_weights, account, hero, weight)
     teams = {}
     for side in ("RADIANT", "DIRE"):
         team_id = target[f"{side.lower()}_team_id"]
