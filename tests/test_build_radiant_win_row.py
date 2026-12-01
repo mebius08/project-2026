@@ -6,9 +6,12 @@ import json
 
 import pytest
 
-from app.analytics.historical_snapshot import HistoricalObservation, POV_FIELDS
-from tests.test_featured_snapshot import example  # noqa: F401 -- local cache/snapshot fixture
-from tests.test_contextual_snapshot import inputs  # noqa: F401 -- fixture dependency
+from app.analytics.historical_snapshot import (
+    HistoricalObservation, POV_FIELDS, prepare_historical_observations, select_historical_snapshot,
+)
+from app.replay_snapshot_sources import MATCH_SOURCES, load_snapshot_sources
+from tests.test_export_snapshot_timeline import write_sources
+from tests.test_featured_snapshot import example, inputs  # noqa: F401 -- local cache/snapshot fixtures
 from tools import build_radiant_win_row as module
 
 
@@ -172,18 +175,74 @@ def test_future_observation_and_unconfirmed_requested_tick_are_rejected(data):
                                     requested_replay_tick=None, cache_dir=folder)
 
 
-def test_reuses_attach_and_is_read_only(data, monkeypatch):
+def test_validates_once_and_is_read_only(data, monkeypatch):
     payload = data[4](False)
     snapshot, features, _, folder, _ = data
     before = deepcopy((snapshot, features, payload))
     files = {p.name: p.read_bytes() for p in folder.iterdir()}
-    original, calls = module.attach_historical_features, []
-    def attach(game, record, *, phase, cache_dir):
+    original, calls = module.validate_historical_features, []
+    original_projection, projections = module.project_snapshot, []
+
+    def validate(game, record, *, phase, cache_dir):
         calls.append(phase)
         return original(game, record, phase=phase, cache_dir=cache_dir)
-    monkeypatch.setattr(module, "attach_historical_features", attach)
+
+    def project(game, view, **kwargs):
+        projections.append(game)
+        return original_projection(game, view, **kwargs)
+
+    monkeypatch.setattr(module, "validate_historical_features", validate)
+    monkeypatch.setattr(module, "project_snapshot", project)
     built = row(data, opendota_match=payload)
-    assert calls == ["POST_DRAFT"]
+    assert calls == ["POST_DRAFT"] and len(projections) == 1 and projections[0] is snapshot
     built["X"]["historical"]["players"][0]["prior_match_count"] = 999
+    built["metadata"]["historical_metadata"]["experience"]["coverage"].clear()
     assert (snapshot, features, payload) == before
     assert {p.name: p.read_bytes() for p in folder.iterdir()} == files
+
+
+@pytest.mark.parametrize("time,tick,expected", [
+    (Decimal("12.0334000000000000000000000001"), 201, (
+        "0bfff7ca0f7ff605e3c0131893c0234d3ccfcbf1507629c879157a97dd25b725",
+        "2d1513b09d1937a0f41d5fe5355d2455074d2878db4bda3c6646768d169feeac",
+        "f9307f91235d81665eeb82efeb6664507ec1b02f162a7b785acc8969428ebb0d",
+    )),
+    (Decimal("20.0334"), 200, (
+        "f662fecb8a6c5353ee1a60403da1ef0ef2c93daaaeccc2ed1db486d81ce4d3e5",
+        "a1ddbd5229430e5369b4280b6d701ff1f616d54929f14dabbe519efa84daa90c",
+        "dcec66961eb0917128d6ad90510842e8db6f1187e5de18ef9a9d4ff5efd20c1c",
+    )),
+])
+def test_direct_row_matches_original_pipeline(data, time, tick, expected):
+    _, features, _, folder, label = data
+    write_sources(folder)
+    mid = str(features["match_id"])
+    match, economy, pov, sources = load_snapshot_sources(folder, mid, MATCH_SOURCES[mid])
+    economy.extend([
+        dict(economy[0], actual_game_time_seconds=Decimal("5"), replay_tick=301, radiant_net_worth=9000),
+        dict(economy[0], actual_game_time_seconds=Decimal("25"), replay_tick=190, radiant_net_worth=9999),
+    ])
+    prepared = prepare_historical_observations(match, economy, pov, **sources)
+    snapshot = select_historical_snapshot(prepared, time, requested_replay_tick=tick)
+    assert snapshot.observations["economy"].replay_tick == 100
+    payload = label(False)
+    for (view, observer), digest in zip(module.VIEWS.items(), expected, strict=True):
+        built = module.build_radiant_win_row(snapshot, features, phase="POST_DRAFT", view=view,
+            requested_replay_tick=tick, opendota_match=payload, cache_dir=folder)
+        assert built["y"] is False and built["metadata"]["game_time_seconds"] == time
+        if observer:
+            assert set(built["metadata"]["availability"]["observations"]) == {"pov", "pov_enemy_positions"}
+            assert set(built["X"]["historical"]["teams"]) == {observer}
+            assert "radiant_net_worth" not in built["X"]["game"]
+        else:
+            assert built["X"]["game"]["radiant_net_worth"] == 500
+        # Full X/y/metadata from d6ea584, with exact Decimal values serialized as strings.
+        encoded = json.dumps(built, sort_keys=True, default=str, separators=(",", ":"), allow_nan=False).encode()
+        assert hashlib.sha256(encoded).hexdigest() == digest
+
+
+def test_direct_features_still_reject_inexact_source_numbers(data):
+    snapshot, *_ = data
+    snapshot.observations["economy"].values["radiant_current_gold"] = 1.1
+    with pytest.raises(ValueError, match="exact finite number"):
+        row(data)

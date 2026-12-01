@@ -33,6 +33,7 @@ time. No GLOBAL positions or lifecycle state are consulted for enemy knowledge.
 """
 
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, localcontext
 from typing import Literal
@@ -59,6 +60,11 @@ ENEMY_OBSERVATION_FIELDS = (
     "last_seen_game_time_seconds", "last_seen_age_seconds", "last_seen_x", "last_seen_y",
 )
 TEAMS = ("RADIANT", "DIRE")
+CHANNEL_ORIGINS = {
+    "economy": "HISTORICAL_ORACLE", "heroes": "HISTORICAL_ORACLE",
+    "spatial_global": "HISTORICAL_ORACLE", "pov": "HISTORICAL_TEAM_POV",
+    "pov_enemy_positions": "HISTORICAL_TEAM_POV",
+}
 
 
 @dataclass(frozen=True)
@@ -149,7 +155,7 @@ def _as_of(candidates: Sequence[tuple[Decimal, int, dict]], time: Decimal,
         return HistoricalObservation(origin, "NO_PRECEDING_SNAPSHOT", None, None, None, None)
     observed_time, tick, values = selected
     return HistoricalObservation(origin, "AVAILABLE", observed_time, tick,
-                                 _elapsed_seconds(time, observed_time), values)
+                                 _elapsed_seconds(time, observed_time), deepcopy(values))
 
 
 def _hero_candidates(records: Sequence[Mapping], match: MatchIdentity) -> list:
@@ -494,15 +500,22 @@ def build_historical_snapshot(
     source-frame metadata; last_seen_age_at_requested_time_seconds is calculated
     separately from the original last-seen timestamp, without float arithmetic.
     """
+    prepared = prepare_historical_observations(
+        match, economy_records, pov_records, hero_records=hero_records,
+        spatial_records=spatial_records, replay_sha256=replay_sha256, enemy_records=enemy_records,
+    )
+    return select_historical_snapshot(prepared, t, requested_replay_tick=requested_replay_tick)
+
+
+def prepare_historical_observations(
+    match: MatchIdentity, economy_records: Sequence[Mapping], pov_records: Sequence[Mapping], *,
+    hero_records: Sequence[Mapping] | None = None, spatial_records: Sequence[Mapping] | None = None,
+    replay_sha256: str | None = None, enemy_records: Sequence[Mapping] | None = None,
+) -> tuple[MatchIdentity, dict[str, list]]:
+    """Validate and normalize one match's inputs once, before selecting any anchors."""
     if not isinstance(match, MatchIdentity):
         raise ValueError("Pass a MatchIdentity, not a complete match/result record.")
     match = MatchIdentity(match.source, match.source_match_id)
-    requested_time = _seconds(t)
-    if requested_replay_tick is not None and (
-        isinstance(requested_replay_tick, bool) or not isinstance(requested_replay_tick, int)
-        or requested_replay_tick < 0
-    ):
-        raise ValueError("Requested replay tick must be a nonnegative integer or None.")
     economy, economic_ticks = [], set()
     for row in economy_records:
         time, tick = _row_time_tick(row, match)
@@ -522,31 +535,34 @@ def build_historical_snapshot(
         teams[team] = _values(row, POV_FIELDS)
     pov = [(time, tick, {team: teams[team] for team in TEAMS})
            for tick, (time, teams) in frames.items() if set(teams) == set(TEAMS)]
-    observations = {
-        "economy": _as_of(economy, requested_time, "HISTORICAL_ORACLE", requested_replay_tick),
-        "pov": _as_of(pov, requested_time, "HISTORICAL_TEAM_POV", requested_replay_tick),
-    }
+    prepared = {"economy": economy, "pov": pov}
     if hero_records is not None:
-        observations["heroes"] = _as_of(
-            _hero_candidates(hero_records, match), requested_time, "HISTORICAL_ORACLE",
-            requested_replay_tick,
-        )
+        prepared["heroes"] = _hero_candidates(hero_records, match)
     if spatial_records is not None:
-        observations["spatial_global"] = _as_of(
-            _spatial_candidates(spatial_records, match, replay_sha256), requested_time,
-            "HISTORICAL_ORACLE", requested_replay_tick,
-        )
+        prepared["spatial_global"] = _spatial_candidates(spatial_records, match, replay_sha256)
     if enemy_records is not None:
-        observation = _as_of(
-            _enemy_candidates(enemy_records, match, replay_sha256), requested_time,
-            "HISTORICAL_TEAM_POV", requested_replay_tick,
-        )
-        if observation.values is not None:
-            for enemies in observation.values.values():
-                for enemy in enemies:
-                    seen = enemy["last_seen_game_time_seconds"]
-                    enemy["last_seen_age_at_requested_time_seconds"] = (
-                        _elapsed_seconds(requested_time, seen) if seen is not None else None
-                    )
-        observations["pov_enemy_positions"] = observation
+        prepared["pov_enemy_positions"] = _enemy_candidates(enemy_records, match, replay_sha256)
+    return match, prepared
+
+
+def select_historical_snapshot(prepared: tuple[MatchIdentity, dict[str, list]], t: Time, *,
+                               requested_replay_tick: int | None = None) -> HistoricalSnapshot:
+    """Select detached observations from the prepared data of this match."""
+    match, candidates = prepared
+    requested_time = _seconds(t)
+    if requested_replay_tick is not None and (
+        isinstance(requested_replay_tick, bool) or not isinstance(requested_replay_tick, int)
+        or requested_replay_tick < 0
+    ):
+        raise ValueError("Requested replay tick must be a nonnegative integer or None.")
+    observations = {channel: _as_of(rows, requested_time, CHANNEL_ORIGINS[channel], requested_replay_tick)
+                    for channel, rows in candidates.items()}
+    enemy_observation = observations.get("pov_enemy_positions")
+    if enemy_observation and enemy_observation.values is not None:
+        for enemies in enemy_observation.values.values():
+            for enemy in enemies:
+                seen = enemy["last_seen_game_time_seconds"]
+                enemy["last_seen_age_at_requested_time_seconds"] = (
+                    _elapsed_seconds(requested_time, seen) if seen is not None else None
+                )
     return HistoricalSnapshot(match, requested_time, observations)

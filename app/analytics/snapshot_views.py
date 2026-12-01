@@ -10,16 +10,11 @@ from collections.abc import Mapping
 from decimal import Decimal
 
 from app.analytics.historical_snapshot import (
-    HistoricalObservation, HistoricalSnapshot, MatchIdentity,
+    CHANNEL_ORIGINS, HistoricalObservation, HistoricalSnapshot, MatchIdentity,
     _elapsed_seconds, _enemy_positions, _seconds,
 )
 
 
-CHANNEL_ORIGINS = {
-    "economy": "HISTORICAL_ORACLE", "heroes": "HISTORICAL_ORACLE",
-    "spatial_global": "HISTORICAL_ORACLE", "pov": "HISTORICAL_TEAM_POV",
-    "pov_enemy_positions": "HISTORICAL_TEAM_POV",
-}
 VIEWS = {"HISTORICAL_GLOBAL": None, "HISTORICAL_RADIANT_POV": "RADIANT", "HISTORICAL_DIRE_POV": "DIRE"}
 POV_FIELDS = (
     "visible_enemy_count", "visible_enemy_with_position_count", "hidden_enemy_count",
@@ -50,7 +45,7 @@ STRING_FIELDS = {"source", "source_match_id", "replay_sha256", "team", "pov_team
 
 
 def _fields(data: Mapping, allowed: tuple[str, ...], *, strict: bool,
-            required: tuple[str, ...] | None = None) -> dict:
+            required: tuple[str, ...] | None = None, exact_numbers: bool = False) -> dict:
     if not isinstance(data, Mapping):
         raise ValueError("Observation payloads must be mappings.")
     required = allowed if required is None else required
@@ -69,14 +64,16 @@ def _fields(data: Mapping, allowed: tuple[str, ...], *, strict: bool,
                 if isinstance(value, bool) or not isinstance(value, (int, str)):
                     raise ValueError("Invalid match identity.")
             else:
+                if exact_numbers and not isinstance(value, (int, Decimal)):
+                    raise ValueError("Expected an exact finite number or NULL.")
                 _seconds(value)  # Validate immutable numeric leaves without converting them.
         result[field] = value
     return result
 
 
-def _oracle_payload(channel: str, values: Mapping) -> dict:
+def _oracle_payload(channel: str, values: Mapping, *, exact_numbers: bool) -> dict:
     if channel == "economy":
-        return _fields(values, ECONOMY_FIELDS, strict=True)
+        return _fields(values, ECONOMY_FIELDS, strict=True, exact_numbers=exact_numbers)
     if not isinstance(values, Mapping) or not isinstance(values.get("players"), list):
         raise ValueError("Oracle hero/position payloads require a player list.")
     metadata = {key: value for key, value in values.items() if key != "players"}
@@ -87,21 +84,24 @@ def _oracle_payload(channel: str, values: Mapping) -> dict:
         if not isinstance(player, Mapping):
             raise ValueError("Player payload must be a mapping.")
         if channel == "spatial_global":
-            copied = _fields(player, SPATIAL_FIELDS, strict=True, required=SPATIAL_REQUIRED)
+            copied = _fields(player, SPATIAL_FIELDS, strict=True, required=SPATIAL_REQUIRED,
+                             exact_numbers=exact_numbers)
         else:
             copied = _fields({key: value for key, value in player.items() if key != "items"},
-                             HERO_FIELDS, strict=True)
+                             HERO_FIELDS, strict=True, exact_numbers=exact_numbers)
             if "items" not in player or (player["items"] is not None and not isinstance(player["items"], list)):
                 raise ValueError("Hero inventory must be a list or None.")
             copied["items"] = None if player["items"] is None else [
-                _fields(item, ("inventory_slot", "item_name"), strict=True) for item in player["items"]
+                _fields(item, ("inventory_slot", "item_name"), strict=True, exact_numbers=exact_numbers)
+                for item in player["items"]
             ]
         players.append(copied)
     return result | {"players": players}
 
 
 def _team_payload(channel: str, values: Mapping, teams: tuple[str, ...],
-                  observation: HistoricalObservation, snapshot: HistoricalSnapshot, *, strict: bool) -> dict:
+                  observation: HistoricalObservation, snapshot: HistoricalSnapshot, *, strict: bool,
+                  exact_numbers: bool) -> dict:
     if not isinstance(values, Mapping) or (strict and set(values) != {"RADIANT", "DIRE"}):
         raise ValueError("Team observation payload must contain the requested team scope.")
     result = {}
@@ -109,14 +109,14 @@ def _team_payload(channel: str, values: Mapping, teams: tuple[str, ...],
         if team not in values:
             raise ValueError("Requested team's observation is missing; no opposite-team fallback.")
         if channel == "pov":
-            result[team] = _fields(values[team], POV_FIELDS, strict=strict)
+            result[team] = _fields(values[team], POV_FIELDS, strict=strict, exact_numbers=exact_numbers)
             continue
         rows = values[team]
         if not isinstance(rows, list) or len(rows) != 5:
             raise ValueError("Enemy observations require five enemies per observer.")
         enemies = []
         for row in rows:
-            enemy = _fields(row, ENEMY_FIELDS, strict=strict)
+            enemy = _fields(row, ENEMY_FIELDS, strict=strict, exact_numbers=exact_numbers)
             if (enemy["pov_team"] != team or enemy["enemy_team"] != ("DIRE" if team == "RADIANT" else "RADIANT")
                     or enemy["source"] != snapshot.match.source
                     or enemy["source_match_id"] != snapshot.match.source_match_id
@@ -139,12 +139,13 @@ def _team_payload(channel: str, values: Mapping, teams: tuple[str, ...],
 
 
 def project_snapshot(snapshot: HistoricalSnapshot, view: str, *,
-                     requested_replay_tick: int | None = None) -> dict:
+                     requested_replay_tick: int | None = None, exact_numbers: bool = False) -> dict:
     """Return a detached historical view with explicit metadata and payload fields.
 
     GLOBAL preserves all present confirmed channels; optional channels absent in
     the input stay absent. Explicit NO_PRECEDING_SNAPSHOT envelopes are retained.
     Team views never consult oracle payloads or the other team's payload.
+    Numeric feature extraction requires exact int/Decimal payload values.
     """
     if not isinstance(view, str) or view not in VIEWS:
         raise ValueError("Unknown historical snapshot view.")
@@ -183,8 +184,9 @@ def project_snapshot(snapshot: HistoricalSnapshot, view: str, *,
                     or age != _elapsed_seconds(time, observed)):
                 raise ValueError("Observation time, tick or age contradicts the requested moment.")
             values = (_team_payload(channel, observation.values, (team,) if team else ("RADIANT", "DIRE"),
-                                    observation, snapshot, strict=team is None)
-                      if channel in ("pov", "pov_enemy_positions") else _oracle_payload(channel, observation.values))
+                                    observation, snapshot, strict=team is None, exact_numbers=exact_numbers)
+                      if channel in ("pov", "pov_enemy_positions") else
+                      _oracle_payload(channel, observation.values, exact_numbers=exact_numbers))
         else:
             raise ValueError("Unknown observation availability status.")
         observations[channel] = {
@@ -198,3 +200,9 @@ def project_snapshot(snapshot: HistoricalSnapshot, view: str, *,
         "requested_game_time_seconds": time, "requested_replay_tick": requested_replay_tick,
         "observations": observations,
     }
+
+
+def json_decimal(value: object) -> str:
+    if isinstance(value, Decimal) and value.is_finite():
+        return str(value)
+    raise TypeError(f"Unsupported JSON value: {type(value).__name__}.")

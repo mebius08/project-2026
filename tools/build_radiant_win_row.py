@@ -1,6 +1,6 @@
 """One historical post-draft X/y row; no export, fitting or outcome inference.
 
-Game predictors reuse the timeline extractor's explicit numeric view allowlist.
+Game predictors use the same explicit numeric view allowlist as the timeline CSV.
 Historical predictors reuse existing counts/weights, never IDs or coverage.
 Team POV rows contain only that observer's game and historical team/player
 sections. This is a historical scope, not evidence of LIVE availability.
@@ -19,11 +19,11 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from app.analytics.featured_snapshot import PLAYER_METRICS, TEAM_METRICS, attach_historical_features
+from app.analytics.featured_snapshot import PLAYER_METRICS, TEAM_METRICS, validate_historical_features
 from app.analytics.historical_match_context import DEFAULT_CACHE_DIR
 from app.analytics.historical_snapshot import HistoricalSnapshot
+from app.analytics.snapshot_features import extract_projected_features
 from app.analytics.snapshot_views import VIEWS, project_snapshot
-from tools.extract_snapshot_features import FEATURES_BY_VIEW, extract_record
 
 
 def _label(payload, context):
@@ -68,17 +68,15 @@ def build_radiant_win_row(
     projection rechecks observation causality, origin and scope before extraction.
     Full OpenDota statistics are never copied into X or row metadata.
     """
-    if phase != "POST_DRAFT":
-        raise ValueError("An explicit POST_DRAFT historical phase is required.")
     if view not in VIEWS:
         raise ValueError("Choose an explicit historical observation view; LIVE is unsupported.")
     if type(requested_replay_tick) is not int or requested_replay_tick < 0:
         raise ValueError("Pass a confirmed nonnegative requested replay tick.")
-    attached = attach_historical_features(snapshot, feature_record, phase=phase, cache_dir=cache_dir)
-    state, features = attached.contextual_snapshot, attached.match_features
-    projected = project_snapshot(state.snapshot, view, requested_replay_tick=requested_replay_tick)
-    projected["replay_sha256"] = state.match_context["replay_sha256"]
-    numeric = extract_record(projected)
+    features = feature_record
+    context = validate_historical_features(snapshot, features, phase=phase, cache_dir=cache_dir)
+    projected = project_snapshot(snapshot, view, requested_replay_tick=requested_replay_tick, exact_numbers=True)
+    projected["replay_sha256"] = context["replay_sha256"].lower()
+    game_features, feature_statuses, source_statuses = extract_projected_features(projected)
     observer = VIEWS[view]
     sides = ("RADIANT", "DIRE") if observer is None else (observer,)
     players = sorted((p for p in features["player_features"] if p["team"] in sides),
@@ -91,15 +89,15 @@ def build_radiant_win_row(
             historical_teams[side][group] = {name: row[name] for name in fields if name != "status"}
             team_statuses[side][group] = row["status"]
     x = dict(
-        game={name: numeric[name] for name in FEATURES_BY_VIEW[view]},
+        game=game_features,
         historical=dict(teams=historical_teams, players=[
             {name: p[name] for name in PLAYER_METRICS if not name.endswith("status")} for p in players]),
     )
-    y, label_metadata = _label(opendota_match, state.match_context)
+    y, label_metadata = _label(opendota_match, context)
     metadata = dict(
-        match_id=features["match_id"], source=state.snapshot.match.source,
-        replay_sha256=state.match_context["replay_sha256"], start_time=features["start_time"],
-        game_time_seconds=state.snapshot.requested_game_time_seconds,
+        match_id=features["match_id"], source=snapshot.match.source,
+        replay_sha256=context["replay_sha256"], start_time=features["start_time"],
+        game_time_seconds=snapshot.requested_game_time_seconds,
         requested_replay_tick=requested_replay_tick, view=view, phase=phase,
         provenance=deepcopy(features["provenance"]), context_provenance=features["context_provenance"],
         half_life_days=features["half_life_days"], historical_metadata=deepcopy(features["metadata"]),
@@ -109,10 +107,9 @@ def build_radiant_win_row(
         availability=dict(
             observations={channel: {key: value for key, value in envelope.items() if key != "values"}
                           for channel, envelope in projected["observations"].items()},
-            game_features={name: numeric[f"feature_status_{name}"] for name in FEATURES_BY_VIEW[view]},
-            source_statuses=json.loads(numeric["source_statuses"]), teams=team_statuses,
+            game_features=feature_statuses, source_statuses=source_statuses, teams=team_statuses,
             players=[{name: p[name] for name in ("status", "hero_status")} for p in players]),
         target="radiant_win", label=label_metadata,
         limitation="Observed historical sample; buffer does not prove wall-clock result availability or LIVE access.",
     )
-    return dict(X=deepcopy(x), y=y, metadata=metadata)
+    return dict(X=x, y=y, metadata=metadata)

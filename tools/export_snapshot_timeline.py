@@ -17,39 +17,14 @@ import tempfile
 from typing import TextIO
 
 from app.analytics.historical_snapshot import (
-    MatchIdentity, _row_time_tick, build_historical_snapshot,
+    CHANNEL_ORIGINS, TEAMS, MatchIdentity, _row_time_tick,
+    prepare_historical_observations, select_historical_snapshot,
 )
-from app.analytics.snapshot_views import CHANNEL_ORIGINS, VIEWS, project_snapshot
-from tools import inspect_historical_snapshot as inspector
+from app.analytics.snapshot_views import VIEWS, json_decimal, project_snapshot
+from app.replay_snapshot_sources import MATCH_SOURCES, load_snapshot_sources
 
 
-def _load_match(match_id: str) -> tuple:
-    """Load each of the four files once, reusing the inspector's exact adapters."""
-    if match_id not in inspector.MATCH_SOURCES:
-        raise ValueError(f"Unsupported match ID {match_id}.")
-    paths = [inspector.ROOT / path for path in inspector.MATCH_SOURCES[match_id]]
-    for path in paths:
-        if not path.is_file():
-            raise ValueError(f"Match {match_id}: required source file is missing: {path}")
-    compact_path, spatial_path, pov_path, enemy_path = paths
-    compact = inspector._json_source(compact_path, match_id)
-    spatial = inspector._json_source(spatial_path, match_id)
-    sha = compact["replay_sha256"]
-    if spatial["replay_sha256"] != sha or spatial.get("artifact_kind") != "replay_hero_positions":
-        raise ValueError(f"Match {match_id}: conflicting spatial SHA or artifact kind.")
-    for field in ("clock_normalization_method", "zero_replay_tick", "pause_ticks", "pause_seconds", "pause_witnessed"):
-        if field in compact and field in spatial and compact[field] != spatial[field]:
-            raise ValueError(f"Match {match_id}: conflicting replay clock metadata {field}.")
-    pov = inspector._csv_source(pov_path, inspector.TEAM_COLUMNS, match_id, sha)
-    enemies = inspector._csv_source(enemy_path, inspector.ENEMY_OBSERVATION_FIELDS, match_id, sha)
-    lineage = dict(source=inspector.SOURCE, source_match_id=match_id, match_id=match_id, replay_sha256=sha)
-    sources = dict(
-        hero_records=[lineage | frame for frame in compact["snapshots"]],
-        spatial_records=[lineage | frame for frame in spatial["snapshots"]],
-        enemy_records=enemies, replay_sha256=sha,
-    )
-    return (MatchIdentity(inspector.SOURCE, match_id), sha,
-            inspector._economy_rows(compact["snapshots"], match_id), inspector._pov_rows(pov, match_id), sources)
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def _paired_anchors(match: MatchIdentity, pov: list[dict]) -> list[tuple[Decimal, int]]:
@@ -58,10 +33,10 @@ def _paired_anchors(match: MatchIdentity, pov: list[dict]) -> list[tuple[Decimal
         time, tick = _row_time_tick(row, match)
         team = row["pov_team"]
         observed, teams = frames.setdefault(tick, (time, set()))
-        if team not in inspector.TEAMS or team in teams or time != observed:
+        if team not in TEAMS or team in teams or time != observed:
             raise ValueError(f"Match {match.source_match_id}: duplicate or inconsistent POV anchor {tick}.")
         teams.add(team)
-    if not frames or any(teams != set(inspector.TEAMS) for _, teams in frames.values()):
+    if not frames or any(teams != set(TEAMS) for _, teams in frames.values()):
         raise ValueError(f"Match {match.source_match_id}: anchors require complete Radiant/Dire pairs.")
     return sorted((time, tick) for tick, (time, _) in frames.items())
 
@@ -69,15 +44,15 @@ def _paired_anchors(match: MatchIdentity, pov: list[dict]) -> list[tuple[Decimal
 def iter_timeline_records() -> Iterator[dict]:
     """Build once per exact anchor; project all views without rereading sources."""
     replay_matches = {}
-    for match_id in sorted(inspector.MATCH_SOURCES, key=int):
-        match, sha, economy, pov, sources = _load_match(match_id)
+    for match_id in sorted(MATCH_SOURCES, key=int):
+        match, economy, pov, sources = load_snapshot_sources(ROOT, match_id, MATCH_SOURCES[match_id])
+        sha = sources["replay_sha256"]
+        prepared = prepare_historical_observations(match, economy, pov, **sources)
         if replay_matches.setdefault(sha, match_id) != match_id:
             raise ValueError("A replay SHA is shared by different match IDs.")
         for time, tick in _paired_anchors(match, pov):
             try:
-                snapshot = build_historical_snapshot(
-                    match, time, economy, pov, requested_replay_tick=tick, **sources,
-                )
+                snapshot = select_historical_snapshot(prepared, time, requested_replay_tick=tick)
                 for view in VIEWS:
                     # Projection validates every present observation's time/tick,
                     # age, provenance and payload; Team POV filtering stays there.
@@ -128,7 +103,7 @@ def _run(stream: TextIO | None) -> dict:
         match_counts = matches.setdefault(mid, _counts())
         for counts in (overall, match_counts):
             counts["records_by_view"][view] += 1
-            if view == inspector.DEFAULT_VIEW:
+            if VIEWS[view] is None:
                 if set(payload["observations"]) != set(CHANNEL_ORIGINS):
                     raise ValueError("GLOBAL timeline requires all five observation channels.")
                 counts["anchors"] += 1
@@ -137,7 +112,7 @@ def _run(stream: TextIO | None) -> dict:
                     if channel in counts["ages"] and observation["status"] == "AVAILABLE":
                         counts["ages"][channel].append(observation["age_seconds"])
         # Dry-run also validates JSON serialization, without creating any file.
-        line = json.dumps(payload, default=inspector._json_decimal, ensure_ascii=False,
+        line = json.dumps(payload, default=json_decimal, ensure_ascii=False,
                           allow_nan=False, sort_keys=True, separators=(",", ":"))
         if stream is not None:
             stream.write(line + "\n")
@@ -150,7 +125,7 @@ def _run(stream: TextIO | None) -> dict:
 
 def export_timeline(out: Path | None = None) -> dict:
     """Dry-run without writes, or atomically publish one explicitly named JSONL."""
-    protected = {(inspector.ROOT / path).resolve() for paths in inspector.MATCH_SOURCES.values() for path in paths}
+    protected = {(ROOT / path).resolve() for paths in MATCH_SOURCES.values() for path in paths}
     if out is not None and out.resolve() in protected:
         raise ValueError("Output must not overwrite a source artifact.")
     temporary = None
@@ -179,7 +154,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         report = export_timeline(args.out)
-        print(json.dumps(report, default=inspector._json_decimal, ensure_ascii=False, allow_nan=False, indent=2))
+        print(json.dumps(report, default=json_decimal, ensure_ascii=False, allow_nan=False, indent=2))
     except (OSError, ValueError, TypeError, KeyError, InvalidOperation) as error:
         print(f"Historical timeline error: {error}", file=sys.stderr)
         return 1

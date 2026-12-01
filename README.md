@@ -299,6 +299,22 @@ start times. Team results require estimated completion plus 24 hours to be
 strictly earlier than the target start time. This buffer accounts conservatively
 for unmeasured pauses and publication delays.
 
+### Historical training rows and diagnostics
+
+Call `tools.build_radiant_win_row.build_radiant_win_row` with a
+`HistoricalSnapshot`, one in-memory match feature record, explicit
+`phase="POST_DRAFT"`, a view and the confirmed requested replay tick. The row
+contains `X`, `y` and `metadata`. Supply the original OpenDota match payload
+to verify and attach the optional result label. Compact and sidecar consumers
+can use `load_snapshot_sources`, `prepare_historical_observations` and
+`select_historical_snapshot` to reuse validated observations across anchors.
+
+`tools.inspect_historical_snapshot` examines one anchor and its optional
+lookback. `tools.export_snapshot_timeline` exports all three historical views
+for review. `tools.extract_snapshot_features` produces an optional diagnostic
+CSV from that JSONL. The row builder uses the same view projection and numeric
+formulas directly in memory.
+
 Importer database tests use a private temporary PostgreSQL cluster on a Unix
 socket. Tests that need the cluster skip when `initdb`, `pg_ctl` or `postgres`
 is absent from `PATH`.

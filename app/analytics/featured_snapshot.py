@@ -1,25 +1,17 @@
-"""Attach one validated-format match feature record to an existing snapshot.
+"""Validate historical post-draft features against one snapshot and its local context.
 
-Read-only historical POST_DRAFT composition, not a LIVE/pre-draft view. Game
-seconds and Unix match start_time are distinct clocks and never converted here.
-No history, weights, outcome or game-state fields are computed. Contextual
-composition owns snapshot lineage/actor validation; this layer checks the new
-feature record against that context and its actors. Missing SHA/IDs remain
-unknown, never reconstructed. Coverage and identity metadata are not predictors.
+Game seconds and Unix match start_time remain separate. Known snapshot, context
+and feature identities must agree. Missing IDs and unavailable observations stay
+unknown. The validation returns the context without copying the inputs.
 """
 
 from collections.abc import Mapping
-from copy import deepcopy
-from dataclasses import dataclass
 import math
 from pathlib import Path
 from typing import Literal
 
-from app.analytics.contextual_snapshot import (
-    ContextualHistoricalSnapshot, _actor, _lineage, compose_historical_snapshot,
-)
-from app.analytics.historical_match_context import DEFAULT_CACHE_DIR
-from app.analytics.historical_snapshot import HistoricalSnapshot
+from app.analytics.historical_match_context import DEFAULT_CACHE_DIR, load_historical_match_context
+from app.analytics.historical_snapshot import CHANNEL_ORIGINS, HistoricalObservation, HistoricalSnapshot, MatchIdentity
 
 
 TEAM_METRICS = {
@@ -33,10 +25,40 @@ PROVENANCE = dict(experience="HISTORICAL_OBSERVED_EXPERIENCE",
                   performance="HISTORICAL_OPENDOTA_TEAM_PERFORMANCE")
 
 
-@dataclass(frozen=True)
-class FeaturedHistoricalSnapshot:
-    contextual_snapshot: ContextualHistoricalSnapshot
-    match_features: dict
+def _lineage(row: Mapping, context: Mapping):
+    if not isinstance(row, Mapping):
+        raise ValueError("Snapshot payload must be a mapping.")
+    mid = str(context["match_id"])
+    if (("match_id" in row and str(row["match_id"]) != mid)
+            or ("source_match_id" in row and row["source_match_id"] != mid)
+            or ("source" in row and row["source"] != "replay_clarity")):
+        raise ValueError("Snapshot payload match identity mismatch.")
+    if "replay_sha256" in row and (
+        not isinstance(row["replay_sha256"], str)
+        or row["replay_sha256"].lower() != context["replay_sha256"].lower()
+    ):
+        raise ValueError("Snapshot/context replay SHA mismatch.")
+
+
+def _actor(row: Mapping, context: Mapping, players: dict, *other_rosters, enemy=False):
+    _lineage(row, context)
+    fields = ("enemy_player_slot", "enemy_hero_id", "enemy_team") if enemy else (
+        "player_slot", "hero_id", "team",
+    )
+    if any(field not in row for field in fields):
+        raise ValueError("Snapshot actor requires slot, hero_id and side; use NULL for unknowns.")
+    slot, hero, team = (row[field] for field in fields)
+    if type(slot) is not int or slot not in players:
+        raise ValueError("Snapshot actor slot is not present in context.")
+    for roster in (players, *other_rosters):
+        player = roster[slot]
+        for name, observed in (("hero_id", hero), ("team", team),
+                               ("account_id", row.get("account_id"))):
+            known = player[name]
+            if observed is not None and known is not None and (
+                type(observed) is not type(known) or observed != known
+            ):
+                raise ValueError(f"Snapshot/context {name} mismatch at slot {slot}.")
 
 
 def _fields(row, fields):
@@ -73,23 +95,16 @@ def _team(side, team_id, context, teams):
             raise ValueError(f"Snapshot/feature/context {side} team_id mismatch.")
 
 
-def attach_historical_features(
+def validate_historical_features(
     snapshot: HistoricalSnapshot, feature_record: Mapping, *,
     phase: Literal["POST_DRAFT"], cache_dir: str | Path = DEFAULT_CACHE_DIR,
-) -> FeaturedHistoricalSnapshot:
-    """Attach a detached feature copy after exact match/known-identity checks.
-
-    Explicit phase attests post-draft availability, not a game-time heuristic.
-    The existing local context cache is read via compose_historical_snapshot.
-    A missing/NULL feature SHA cannot prove feature replay lineage. Unavailable
-    actor channels likewise cannot independently confirm their player links.
-    Snapshot observation ticks are preserved; an absent requested tick is not
-    inferred, since HistoricalSnapshot does not retain that field.
-    """
+) -> dict:
+    """Check the match-level features and observations using one validated local context."""
     if phase != "POST_DRAFT":
         raise ValueError("An explicit POST_DRAFT historical phase is required.")
-    if not isinstance(snapshot, HistoricalSnapshot):
-        raise ValueError("Pass an existing HistoricalSnapshot.")
+    if (not isinstance(snapshot, HistoricalSnapshot)
+            or snapshot.snapshot_kind != "HISTORICAL_OBSERVATIONS"):
+        raise ValueError("Pass an existing HistoricalSnapshot of observations.")
     if not isinstance(feature_record, Mapping):
         raise ValueError("Pass one merged match-level feature mapping.")
     required = ("match_id", "start_time", "half_life_days", "context_provenance", "provenance",
@@ -103,9 +118,9 @@ def attach_historical_features(
     if (feature_record["context_provenance"] != "HISTORICAL_POST_DRAFT_CONTEXT"
             or feature_record["provenance"] != PROVENANCE):
         raise ValueError("Incompatible historical/context provenance.")
-    state = compose_historical_snapshot(feature_record["match_id"], snapshot,
-                                        phase=phase, cache_dir=cache_dir)
-    context = state.match_context
+    context = load_historical_match_context(feature_record["match_id"], cache_dir=cache_dir)
+    if snapshot.match != MatchIdentity("replay_clarity", str(context["match_id"])):
+        raise ValueError("Snapshot/context match_id or source mismatch.")
     _lineage({k: feature_record[k] for k in ("match_id", "replay_sha256")
               if feature_record.get(k) is not None}, context)
     if (feature_record["start_time"] is not None and context["start_time"] is not None
@@ -149,25 +164,33 @@ def attach_historical_features(
             or policy.get("estimated_end_is_confirmed_wall_clock") is not False):
         raise ValueError("Missing/incompatible historical availability policy.")
     _id(policy.get("buffer_seconds"), "buffer_seconds", nullable=False)
-    # Reuse actor checks with the feature roster as the second reference. This
-    # catches direct game/feature conflicts even if the cache identity is NULL.
-    for channel, observation in state.snapshot.observations.items():
-        if observation.values is None:
+    for channel, observation in snapshot.observations.items():
+        if (channel not in CHANNEL_ORIGINS or not isinstance(observation, HistoricalObservation)
+                or observation.origin != CHANNEL_ORIGINS[channel]):
+            raise ValueError("Unsupported historical channel or provenance.")
+        values = observation.values
+        if values is None:
             continue
+        _lineage(values, context)
         for side in teams:
             field = f"{side.lower()}_team_id"
-            if field in observation.values:
-                _team(side, observation.values[field], context, teams)
+            if field in values:
+                _team(side, values[field], context, teams)
             if channel == "pov":
-                group = observation.values.get(side)
+                group = values.get(side)
                 if isinstance(group, Mapping) and "team_id" in group:
                     _team(side, group["team_id"], context, teams)
-        if channel not in ("heroes", "spatial_global", "pov_enemy_positions"):
-            continue
-        enemy = channel == "pov_enemy_positions"
-        rows = (r for group in observation.values.values() for r in group) if enemy else observation.values["players"]
-        for row in rows:
-            _actor(row, context, indexed, enemy=enemy)
-            if not enemy and "team_id" in row:
-                _team(row["team"], row["team_id"], context, teams)
-    return FeaturedHistoricalSnapshot(state, deepcopy(dict(feature_record)))
+        if channel in ("heroes", "spatial_global"):
+            for row in values["players"]:
+                _actor(row, context, context_players, indexed)
+                if "team_id" in row:
+                    _team(row["team"], row["team_id"], context, teams)
+        elif channel == "pov_enemy_positions":
+            for observer, rows in values.items():
+                if observer not in teams:
+                    raise ValueError("Unknown observer side.")
+                for row in rows:
+                    _actor(row, context, context_players, indexed, enemy=True)
+                    if row.get("pov_team") != observer or row["enemy_team"] == observer:
+                        raise ValueError("Enemy/observer side mismatch.")
+    return context

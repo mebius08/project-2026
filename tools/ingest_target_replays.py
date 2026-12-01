@@ -31,11 +31,11 @@ from app.replay_fetcher import (
     ReplayFetcher, ReplayFetchError,
 )
 from app.replay_pov_features import build_pov_feature_rows, extract_pov_features
+from app.replay_snapshot_sources import MATCH_SOURCES
 from app.replay_spatial_features import _position
 from app.replay_trajectory import load_replay_trajectory
 from app.storage.postgres import postgres_connection_options_from_env
 from app.tournament_allowlist import load_tournament_allowlist
-from tools.inspect_historical_snapshot import MATCH_SOURCES
 from tools.select_target_matches import READ_ONLY, audit_catalog, parse_as_of
 
 
@@ -163,10 +163,11 @@ def candidates(connection, allowlist, as_of):
     return report, diverse_order(rows)
 
 
-def artifact(path):
+def artifact(path, *, content=None):
     path = Path(path).resolve()
-    return dict(path=str(path.relative_to(ROOT)), sha256=sha256(path),
-                bytes=path.stat().st_size)
+    return dict(path=str(path.relative_to(ROOT)),
+                sha256=sha256(path) if content is None else hashlib.sha256(content).hexdigest(),
+                bytes=path.stat().st_size if content is None else len(content))
 
 
 def verify_saved(entry):
@@ -185,7 +186,9 @@ def seed_existing():
     """Index the eight confirmed outputs; never invoke a parser on these DEMs."""
     entries = {}
     for mid, paths in MATCH_SOURCES.items():
-        compact = json.loads((ROOT / paths[0]).read_text())
+        compact_path, *sidecars = (ROOT / path for path in paths)
+        content = compact_path.read_bytes()
+        compact = json.loads(content)
         dem = ROOT / f"local-data/replays/{mid}.dem"
         sha = sha256(dem)
         if compact["match_id"] != int(mid) or compact["replay_sha256"] != sha:
@@ -193,7 +196,7 @@ def seed_existing():
         entries[mid] = dict(
             match_id=int(mid), league_id=compact["league_id"], existing=True,
             status="PARSE_OK", dem_path=str(dem.relative_to(ROOT)),
-            dem_sha256=sha, artifacts=[artifact(ROOT / p) for p in paths],
+            dem_sha256=sha, artifacts=[artifact(compact_path, content=content), *map(artifact, sidecars)],
             verification="PREVIOUSLY_PARSED_ARTIFACTS_SHA_VERIFIED",
         )
     previous = json.loads(PREVIOUS.read_text())

@@ -6,10 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from app import replay_snapshot_sources as artifacts
 from tools import export_snapshot_timeline as cli
-
-
-INSPECTOR = cli.inspector
 MATCH = "8960991322"
 SHA = "a" * 64
 SPREAD = "123.456789012345678901234567890123456789"
@@ -31,12 +29,12 @@ def write_sources(root, match_id=MATCH, sha=SHA, anchors=ANCHORS):
     compact = [dict(
         game_time_seconds=0, source_game_time_seconds=0.0002, replay_tick=100, players=players,
         teams=[dict(team=team, net_worth=500, current_gold=50 if team == "RADIANT" else None, total_xp=0)
-               for team in INSPECTOR.TEAMS],
+               for team in artifacts.TEAMS],
     )]
     spatial, pov, enemies = [], [], []
     for time, tick in anchors:
         spatial.append(dict(source_game_time_seconds=time, replay_tick=tick, players=positions))
-        for team in INSPECTOR.TEAMS:
+        for team in artifacts.TEAMS:
             lineage = dict(match_id=match_id, replay_sha256=sha, game_time_seconds=str(time),
                            replay_tick=str(tick), pov_team=team)
             pov.append(dict(
@@ -54,7 +52,7 @@ def write_sources(root, match_id=MATCH, sha=SHA, anchors=ANCHORS):
                     last_seen_age_seconds=str(Decimal(str(time)) - Decimal("0.0002")),
                     last_seen_x="1.125", last_seen_y="2.25",
                 ))
-    paths = INSPECTOR.MATCH_SOURCES[match_id]
+    paths = cli.MATCH_SOURCES[match_id]
     for path, frames, extra in (
         (paths[0], compact, dict(winner="DIRE", own_deaths_next_30s=99, future_delta_own_xp_lead=123)),
         (paths[1], spatial, dict(artifact_kind="replay_hero_positions")),
@@ -64,8 +62,8 @@ def write_sources(root, match_id=MATCH, sha=SHA, anchors=ANCHORS):
         destination.write_text(json.dumps(dict(
             match_id=int(match_id), replay_sha256=sha, clock_normalization_status="PROVEN", snapshots=frames, **extra,
         )), encoding="utf-8")
-    for path, columns, rows in ((paths[2], INSPECTOR.TEAM_COLUMNS, pov),
-                                (paths[3], INSPECTOR.ENEMY_OBSERVATION_FIELDS, enemies)):
+    for path, columns, rows in ((paths[2], artifacts.TEAM_COLUMNS, pov),
+                                (paths[3], artifacts.ENEMY_OBSERVATION_FIELDS, enemies)):
         save_csv(root / path, columns, rows)
 
 
@@ -79,8 +77,8 @@ def save_csv(path, columns, rows):
 
 @pytest.fixture
 def sources(tmp_path, monkeypatch):
-    monkeypatch.setattr(INSPECTOR, "ROOT", tmp_path)
-    monkeypatch.setattr(INSPECTOR, "MATCH_SOURCES", {MATCH: INSPECTOR.MATCH_SOURCES[MATCH]})
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    monkeypatch.setattr(cli, "MATCH_SOURCES", {MATCH: cli.MATCH_SOURCES[MATCH]})
     write_sources(tmp_path)
     return tmp_path
 
@@ -97,7 +95,7 @@ def nested_keys(value):
 
 def test_one_anchor_builds_once_and_projects_three_views_with_no_information_leak(sources, monkeypatch):
     write_sources(sources, anchors=ANCHORS[:1])
-    original_build, original_project = cli.build_historical_snapshot, cli.project_snapshot
+    original_build, original_project = cli.select_historical_snapshot, cli.project_snapshot
     builds, views = [], []
 
     def build(*args, **kwargs):
@@ -108,7 +106,7 @@ def test_one_anchor_builds_once_and_projects_three_views_with_no_information_lea
         views.append((view, kwargs["requested_replay_tick"]))
         return original_project(snapshot, view, **kwargs)
 
-    monkeypatch.setattr(cli, "build_historical_snapshot", build)
+    monkeypatch.setattr(cli, "select_historical_snapshot", build)
     monkeypatch.setattr(cli, "project_snapshot", project)
     records = list(cli.iter_timeline_records())
     assert builds == [201] and views == [(view, 201) for view in cli.VIEWS]
@@ -140,8 +138,10 @@ def test_one_anchor_builds_once_and_projects_three_views_with_no_information_lea
 
 
 def test_files_are_loaded_once_per_match_not_per_anchor(sources, monkeypatch):
-    original_json, original_csv = INSPECTOR._json_source, INSPECTOR._csv_source
+    original_json, original_csv = artifacts._json_source, artifacts._csv_source
     reads = []
+    prepare = cli.prepare_historical_observations
+    prepared_matches = []
 
     def read_json(path, *args):
         reads.append(path)
@@ -151,16 +151,22 @@ def test_files_are_loaded_once_per_match_not_per_anchor(sources, monkeypatch):
         reads.append(path)
         return original_csv(path, *args)
 
-    monkeypatch.setattr(INSPECTOR, "_json_source", read_json)
-    monkeypatch.setattr(INSPECTOR, "_csv_source", read_csv)
+    def record_prepare(match, *args, **kwargs):
+        prepared_matches.append(match.source_match_id)
+        return prepare(match, *args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "_json_source", read_json)
+    monkeypatch.setattr(artifacts, "_csv_source", read_csv)
+    monkeypatch.setattr(cli, "prepare_historical_observations", record_prepare)
     assert len(list(cli.iter_timeline_records())) == 6
     assert len(reads) == len(set(reads)) == 4
+    assert prepared_matches == [MATCH]
 
 
 def test_multiple_matches_frames_and_views_have_stable_order_and_unique_keys(sources, monkeypatch):
     other = "8957013760"
     paths = tuple(Path(f"other/{name}") for name in ("compact.json", "spatial.json", "pov.csv", "enemy.csv"))
-    monkeypatch.setattr(INSPECTOR, "MATCH_SOURCES", {MATCH: INSPECTOR.MATCH_SOURCES[MATCH], other: paths})
+    monkeypatch.setattr(cli, "MATCH_SOURCES", {MATCH: cli.MATCH_SOURCES[MATCH], other: paths})
     write_sources(sources, other, "b" * 64, tuple(reversed(ANCHORS)))
     records = list(cli.iter_timeline_records())
     keys = [(int(r["match"]["source_match_id"]), r["requested_game_time_seconds"],
@@ -170,7 +176,7 @@ def test_multiple_matches_frames_and_views_have_stable_order_and_unique_keys(sou
 
 @pytest.mark.parametrize("problem", ["duplicate", "missing_team", "different_time"])
 def test_bad_pov_pairs_are_not_used_as_anchors(sources, problem):
-    path = sources / INSPECTOR.MATCH_SOURCES[MATCH][2]
+    path = sources / cli.MATCH_SOURCES[MATCH][2]
     with path.open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     if problem == "duplicate":
@@ -179,14 +185,14 @@ def test_bad_pov_pairs_are_not_used_as_anchors(sources, problem):
         rows.pop()
     else:
         rows[1]["game_time_seconds"] = "10.0335"
-    save_csv(path, INSPECTOR.TEAM_COLUMNS, rows)
+    save_csv(path, artifacts.TEAM_COLUMNS, rows)
     with pytest.raises(ValueError, match="POV|pairs"):
         cli.export_timeline()
 
 
 @pytest.mark.parametrize("boundary", ["time", "tick"])
 def test_projection_rejects_future_observations_even_if_builder_is_faulty(sources, monkeypatch, boundary):
-    original = cli.build_historical_snapshot
+    original = cli.select_historical_snapshot
 
     def faulty(*args, **kwargs):
         snapshot = original(*args, **kwargs)
@@ -197,7 +203,7 @@ def test_projection_rejects_future_observations_even_if_builder_is_faulty(source
         ))
         return replace(snapshot, observations=snapshot.observations | {"economy": bad})
 
-    monkeypatch.setattr(cli, "build_historical_snapshot", faulty)
+    monkeypatch.setattr(cli, "select_historical_snapshot", faulty)
     with pytest.raises(ValueError, match="time, tick or age"):
         cli.export_timeline()
 
@@ -205,7 +211,7 @@ def test_projection_rejects_future_observations_even_if_builder_is_faulty(source
 @pytest.mark.parametrize(("time", "tick"), [(10.0335, 200), (10.0333, 202)])
 def test_real_builder_excludes_each_future_boundary(sources, time, tick):
     write_sources(sources, anchors=ANCHORS[:1])
-    path = sources / INSPECTOR.MATCH_SOURCES[MATCH][0]
+    path = sources / cli.MATCH_SOURCES[MATCH][0]
     compact = json.loads(path.read_text(encoding="utf-8"))
     future = dict(compact["snapshots"][0], source_game_time_seconds=time, replay_tick=tick)
     compact["snapshots"].append(future)
@@ -219,7 +225,7 @@ def test_real_builder_excludes_each_future_boundary(sources, time, tick):
 def test_decimal_json_null_age_and_tick_are_exact_under_small_context(sources):
     write_sources(sources, anchors=ANCHORS[:1])
     exact = "10.0334000000000000000000000000000000000001"
-    for path in INSPECTOR.MATCH_SOURCES[MATCH]:
+    for path in cli.MATCH_SOURCES[MATCH]:
         full = sources / path
         full.write_text(full.read_text(encoding="utf-8").replace("10.0334", exact), encoding="utf-8")
     out = sources / "timeline.jsonl"
@@ -238,7 +244,7 @@ def test_decimal_json_null_age_and_tick_are_exact_under_small_context(sources):
 
 
 def test_missing_sources_keep_empty_envelopes_and_are_counted(sources):
-    path = sources / INSPECTOR.MATCH_SOURCES[MATCH][0]
+    path = sources / cli.MATCH_SOURCES[MATCH][0]
     compact = json.loads(path.read_text(encoding="utf-8"))
     compact["snapshots"] = []
     path.write_text(json.dumps(compact), encoding="utf-8")
@@ -294,7 +300,7 @@ def test_duplicate_records_do_not_replace_a_complete_output(sources, monkeypatch
 
 @pytest.mark.parametrize("problem", ["missing_file", "sha", "identity"])
 def test_source_errors_are_explicit_and_publish_nothing(sources, capsys, problem):
-    path = sources / INSPECTOR.MATCH_SOURCES[MATCH][1]
+    path = sources / cli.MATCH_SOURCES[MATCH][1]
     if problem == "missing_file":
         path.unlink()
     else:
@@ -309,7 +315,7 @@ def test_source_errors_are_explicit_and_publish_nothing(sources, capsys, problem
 
 
 def test_output_cannot_overwrite_any_source(sources):
-    for relative in INSPECTOR.MATCH_SOURCES[MATCH]:
+    for relative in cli.MATCH_SOURCES[MATCH]:
         path = sources / relative
         before = path.read_bytes()
         with pytest.raises(ValueError, match="overwrite"):

@@ -5,7 +5,8 @@ import json
 
 import pytest
 
-from app.analytics.historical_snapshot import HistoricalObservation, HistoricalSnapshot, MatchIdentity
+from app.analytics.historical_snapshot import HistoricalObservation, HistoricalSnapshot, MatchIdentity, _elapsed_seconds
+from app.analytics.snapshot_features import FEATURES_BY_VIEW, GLOBAL_FEATURES, POV_FEATURES
 from tools import extract_snapshot_features as cli
 
 
@@ -49,10 +50,10 @@ def snapshot(mid="10", sha=SHA, requested="20.0002", frame="10.0002", tick=200):
                 current_x=Decimal("1.125") if visible else None, current_y=Decimal("2.25") if visible else None,
                 last_seen_status="OBSERVED_NOW" if visible else "LAST_SEEN" if seen is not None else "NEVER_SEEN",
                 last_seen_game_time_seconds=seen,
-                last_seen_age_seconds=cli._elapsed_seconds(observed, seen) if seen is not None else None,
+                last_seen_age_seconds=_elapsed_seconds(observed, seen) if seen is not None else None,
                 last_seen_x=Decimal("1.125") if seen is not None else None,
                 last_seen_y=Decimal("2.25") if seen is not None else None,
-                last_seen_age_at_requested_time_seconds=cli._elapsed_seconds(time, seen) if seen is not None else None,
+                last_seen_age_at_requested_time_seconds=_elapsed_seconds(time, seen) if seen is not None else None,
             ))
         enemies[team] = records
     values = dict(
@@ -62,7 +63,7 @@ def snapshot(mid="10", sha=SHA, requested="20.0002", frame="10.0002", tick=200):
         pov=pov, pov_enemy_positions=enemies,
     )
     observations = {channel: HistoricalObservation(origin, "AVAILABLE", observed, 100,
-                                                    cli._elapsed_seconds(time, observed), values[channel])
+                                                    _elapsed_seconds(time, observed), values[channel])
                     for channel, origin in cli.CHANNEL_ORIGINS.items()}
     state = HistoricalSnapshot(MatchIdentity("replay_clarity", mid), time, observations)
     return {view: json.loads(json.dumps(cli.project_snapshot(state, view, requested_replay_tick=tick) |
@@ -86,8 +87,8 @@ def test_exact_global_features_orientation_item_entries_and_coordinate_coverage(
         radiant_item_entry_count=10, dire_item_entry_count=15,
         radiant_observed_global_position_count=4, dire_observed_global_position_count=4,
     )
-    assert {field: row[field] for field in cli.GLOBAL_FEATURES} == expected
-    assert all(row[field] is None and row[f"feature_status_{field}"] == "NOT_IN_VIEW" for field in cli.POV_FEATURES)
+    assert {field: row[field] for field in GLOBAL_FEATURES} == expected
+    assert all(row[field] is None and row[f"feature_status_{field}"] == "NOT_IN_VIEW" for field in POV_FEATURES)
     assert row["provenance"] == "HISTORICAL_ORACLE"
     assert row["heroes_age_seconds"] == Decimal(10)
 
@@ -100,12 +101,12 @@ def test_own_team_features_and_last_seen_stay_separate_from_current_coordinates(
     raw = snapshot()[view]
     row = cli.extract_record(raw)
     expected = raw["observations"]["pov"]["values"][team]
-    for field in cli.POV_FEATURES[:5]:
+    for field in POV_FEATURES[:5]:
         assert row[field] == (Decimal(expected[field]) if expected[field] is not None else None)
     assert row["enemy_last_seen_position_count"] == count
     assert row["max_enemy_last_seen_age_seconds"] == maximum
     assert row["provenance"] == "HISTORICAL_TEAM_POV"
-    assert all(row[field] is None and row[f"feature_status_{field}"] == "NOT_IN_VIEW" for field in cli.GLOBAL_FEATURES)
+    assert all(row[field] is None and row[f"feature_status_{field}"] == "NOT_IN_VIEW" for field in GLOBAL_FEATURES)
     assert row["economy_origin"] is None and row["economy_status"] == "CHANNEL_ABSENT"
     assert not {"x", "y", "current_x", "last_seen_x", "target"} & set(row)
 
@@ -127,9 +128,9 @@ def test_absent_channel_leaves_null_features_with_explicit_status(channel):
     raw = snapshot()[view]
     del raw["observations"][channel]
     row = cli.extract_record(raw)
-    selected = {"economy": cli.GLOBAL_FEATURES[:6], "heroes": cli.GLOBAL_FEATURES[6:12],
-                "spatial_global": cli.GLOBAL_FEATURES[12:], "pov": cli.POV_FEATURES[:5],
-                "pov_enemy_positions": cli.POV_FEATURES[5:]}[channel]
+    selected = {"economy": GLOBAL_FEATURES[:6], "heroes": GLOBAL_FEATURES[6:12],
+                "spatial_global": GLOBAL_FEATURES[12:], "pov": POV_FEATURES[:5],
+                "pov_enemy_positions": POV_FEATURES[5:]}[channel]
     assert all(row[f] is None and row[f"feature_status_{f}"] == "CHANNEL_ABSENT" for f in selected)
     raw["observations"][channel] = dict(origin=cli.CHANNEL_ORIGINS[channel], status="NO_PRECEDING_SNAPSHOT",
                                          actual_game_time_seconds=None, replay_tick=None, age_seconds=None, values=None)
@@ -215,7 +216,7 @@ def test_future_fields_are_rejected_and_never_expand_feature_allowlists(location
         cli.extract_record(raw)
     assert not set(cli.METADATA) & set(cli.FEATURES)
     assert not any(name.startswith("future_") or "_next_" in name for name in cli.COLUMNS)
-    assert set(cli.FEATURES_BY_VIEW["HISTORICAL_GLOBAL"]).isdisjoint(cli.FEATURES_BY_VIEW["HISTORICAL_DIRE_POV"])
+    assert set(FEATURES_BY_VIEW["HISTORICAL_GLOBAL"]).isdisjoint(FEATURES_BY_VIEW["HISTORICAL_DIRE_POV"])
 
 
 def test_decimal_features_timestamps_ages_and_derived_values_are_not_rounded(tmp_path):

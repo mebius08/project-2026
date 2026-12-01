@@ -24,6 +24,35 @@ def candidate(mid, league=19719, start=100):
     return dict(match_id=mid, league_id=league, league_name="Selected", start_time=start)
 
 
+def test_seed_existing_preserves_artifacts_and_hashes_the_parsed_compact_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    previous = tmp_path / "previous.json"
+    previous.write_text('{"matches":[]}')
+    monkeypatch.setattr(cli, "PREVIOUS", previous)
+    paths = tuple(map(Path, ("1.compact.json", "1.spatial.json", "pov.csv", "enemies.csv")))
+    monkeypatch.setattr(cli, "MATCH_SOURCES", {"1": paths})
+    dem = tmp_path / "local-data/replays/1.dem"
+    dem.parent.mkdir(parents=True)
+    dem.write_bytes(b"PBDEMS2\0fixture")
+    digest = cli.sha256(dem)
+    (tmp_path / paths[0]).write_text(json.dumps(dict(match_id=1, league_id=19719, replay_sha256=digest)))
+    for path in paths[1:]:
+        (tmp_path / path).write_bytes(b"fixture")
+    expected = [cli.artifact(tmp_path / path) for path in paths]
+    hash_file = cli.sha256
+    hashed = []
+
+    def record(path):
+        hashed.append(path.relative_to(tmp_path))
+        return hash_file(path)
+
+    monkeypatch.setattr(cli, "sha256", record)
+    entry = cli.seed_existing()["1"]
+    assert entry["status"] == "PARSE_OK" and entry["dem_sha256"] == digest
+    assert entry["artifacts"] == expected
+    assert hashed == [dem.relative_to(tmp_path), *paths[1:]]
+
+
 def test_canonical_checkpoint_queue_stays_compatible_and_deterministic():
     rows = [candidate(5, 1, 90), candidate(6, 1, 100),
             candidate(3, 2, 70), candidate(4, 2, 80), candidate(2, 3, 60)]
