@@ -6,20 +6,14 @@ import pytest
 
 from app.analytics.featured_snapshot import attach_historical_features
 from tests.test_contextual_snapshot import inputs  # noqa: F401 -- shared cache and snapshot fixture
-from tests.test_merge_historical_features import pair
-from tools.merge_historical_features import merge_pair
+from tools.export_historical_features import build_records, load_contexts
 
 
 @pytest.fixture
 def example(request):
     mid, snapshot, cache, save, folder = request.getfixturevalue("inputs")
-    experience, performance = pair(mid, cache["start_time"])
-    for side in ("RADIANT", "DIRE"):
-        team_id = cache[f"{side.lower()}_team_id"]
-        experience["teams"][side]["team_id"] = performance["teams"][side]["team_id"] = team_id
-    for player in experience["players"]:
-        player["team_id"] = cache[f"{player['team'].lower()}_team_id"]
-    return snapshot, merge_pair(experience, performance), cache, save, folder
+    (record,), _ = build_records(load_contexts(folder), [mid], [])
+    return snapshot, record, cache, save, folder
 
 
 def attach(example):

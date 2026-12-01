@@ -8,7 +8,7 @@ Current hero identity inherits HISTORICAL_POST_DRAFT_CONTEXT availability.
 """
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 import math
 from pathlib import Path
 
@@ -49,6 +49,7 @@ def _record_player_weight(player_weights, hero_weights, account, hero, weight):
 def build_historical_experience(
     match_id: int | str, history_match_ids: Iterable[int | str], *,
     cache_dir: str | Path = DEFAULT_CACHE_DIR,
+    contexts: Mapping[int, dict] | None = None,
 ) -> dict:
     """Count distinct strictly earlier matches in the supplied local sample.
 
@@ -58,8 +59,19 @@ def build_historical_experience(
     Team experience follows team_id across sides, never assumes a fixed roster.
     Decayed counts sum 2**(-age_seconds / (45*86400)), using math.fsum.
     Coverage, identities and source metadata are not default numeric predictors.
+    A batch may supply already validated contexts to avoid rereading the cache.
     """
-    target = load_historical_match_context(match_id, cache_dir=cache_dir)
+    def context_for(mid):
+        if contexts is None:
+            return load_historical_match_context(mid, cache_dir=cache_dir)
+        if mid not in contexts:
+            raise FileNotFoundError(f"Missing context for match {mid}.")
+        context = contexts[mid]
+        if context["match_id"] != mid:
+            raise ValueError(f"Context match_id mismatch: {mid}.")
+        return context
+
+    target = context_for(_match_id(match_id))
     _check_identities(target)
     mid, start = target["match_id"], target["start_time"]
     supplied = [_match_id(value) for value in history_match_ids]
@@ -70,7 +82,7 @@ def build_historical_experience(
     if start is not None:
         for previous_id in ids:
             try:
-                previous = load_historical_match_context(previous_id, cache_dir=cache_dir)
+                previous = context_for(previous_id)
             except FileNotFoundError:
                 missing.append(previous_id)
                 excluded["missing_context"] += 1

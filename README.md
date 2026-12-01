@@ -282,6 +282,23 @@ supply player identities, drafts and patches. The historical analytics in
 and results, and lineup continuity with point-in-time selection and a 45-day
 half-life. Context is retrospective post-draft data.
 
+With `POSTGRES_*` set, check the first three targets or write the complete
+match-level dataset directly:
+
+```bash
+python -m tools.export_historical_features --limit 3
+python -m tools.export_historical_features \
+  --out tools/replay_probe/output/historical-match-features.jsonl
+```
+
+Targets come from `PARSE_OK` entries in the replay checkpoint. `--match-id` and
+`--limit` restrict targets while retaining the whole local context sample for
+experience and a single read-only catalog query for team results. The output
+preserves the existing match feature format. Experience uses strictly earlier
+start times. Team results require estimated completion plus 24 hours to be
+strictly earlier than the target start time. This buffer accounts conservatively
+for unmeasured pauses and publication delays.
+
 Importer database tests use a private temporary PostgreSQL cluster on a Unix
 socket. Tests that need the cluster skip when `initdb`, `pg_ctl` or `postgres`
 is absent from `PATH`.
