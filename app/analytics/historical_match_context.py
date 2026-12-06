@@ -86,10 +86,12 @@ def adapt_match_context(cached: Mapping, *, match_id: int | str) -> dict:
             raise ValueError(f"Invalid source provenance field: {field}.")
     for field in ("start_time", "league_id", "radiant_team_id", "dire_team_id", "patch"):
         _integer(value[field], field, minimum=0 if field == "patch" else 1)
+    if value["radiant_team_id"] is not None and value["radiant_team_id"] == value["dire_team_id"]:
+        raise ValueError(f"Identical opposing team IDs in match {mid}.")
 
     if not isinstance(value["players"], list) or len(value["players"]) != 10:
         raise ValueError("Context requires ten player identities.")
-    players, slots, heroes = [], set(), set()
+    players, slots, heroes, accounts = [], set(), set(), set()
     for row in value["players"]:
         player = _fields(row, PLAYER_FIELDS)
         slot = _integer(player["player_slot"], "player_slot", minimum=0, nullable=False)
@@ -104,6 +106,10 @@ def adapt_match_context(cached: Mapping, *, match_id: int | str) -> dict:
         account = _integer(player["account_id"], "account_id")
         if account == 4294967295:
             raise ValueError("Anonymous account sentinel must be NULL in normalized cache.")
+        if account is not None:
+            if account in accounts:
+                raise ValueError(f"Duplicate account_id in match {mid}.")
+            accounts.add(account)
         hero = _integer(player["hero_id"], "hero_id")
         if hero is not None:
             if hero in heroes:

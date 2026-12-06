@@ -272,15 +272,17 @@ cache and `POSTGRES_*` set, check three targets or write the complete dataset:
 
 ```bash
 python -m tools.export_historical_features --limit 3
+mkdir -p tools/replay_probe/output/ml-stage-1a
 python -m tools.export_historical_features \
-  --out tools/replay_probe/output/historical-match-features.jsonl
+  --out tools/replay_probe/output/ml-stage-1a/historical-match-features.jsonl
 ```
 
 Targets come from `PARSE_OK` entries in the replay checkpoint. `--match-id` and
 `--limit` restrict targets while retaining the whole local context sample for
-experience and a single read-only catalog query for team results. The output
-preserves the existing match feature format. Experience uses strictly earlier
-start times. Team results require estimated completion plus 24 hours to be
+experience and a single read-only catalog query for results. The output adds
+opponent strength, draft statistics, player results and roster history to each
+match record. Choose a new output file to preserve earlier exports. Experience
+uses strictly earlier start times. Results require estimated completion plus 24 hours to be
 strictly earlier than the target start time. This buffer accounts conservatively
 for unmeasured pauses and publication delays.
 

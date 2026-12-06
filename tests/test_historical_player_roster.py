@@ -1,6 +1,10 @@
+from types import SimpleNamespace
+
 import pytest
 
+from app.analytics.historical_match_context import load_historical_match_context
 from app.analytics.historical_player_roster import build_historical_player_roster_features
+from app.analytics.historical_team_performance import prepare_historical_results
 from tests.test_historical_experience import TARGET, contexts as contexts
 from tests.test_historical_team_performance import (
     DEFAULT_BUFFER_SECONDS,
@@ -20,7 +24,17 @@ def _cache(contexts, row, **fields):
 
 
 def _build(contexts, rows):
-    return build_historical_player_roster_features(TARGET, rows, cache_dir=contexts[1])
+    folder = contexts[1]
+    target = load_historical_match_context(TARGET, cache_dir=folder)
+
+    def load_previous(mid):
+        try:
+            return load_historical_match_context(mid, cache_dir=folder)
+        except FileNotFoundError:
+            return None
+
+    prepared = prepare_historical_results(target, rows, SimpleNamespace(get=load_previous))
+    return build_historical_player_roster_features(prepared)
 
 
 @pytest.mark.parametrize("replacement", [False, True])
@@ -61,14 +75,14 @@ def test_rates_use_actual_side_and_hero_and_exclude_unknown_outcomes_from_denomi
     _cache(contexts, unresolved)
     player = _build(contexts, [win, loss, unresolved])["players"][0]
     assert player["performance"] == pytest.approx({
-        "prior_match_count": 3, "decayed_prior_match_count": 0.875,
+        "completed_match_count": 3, "weighted_completed_matches": 0.875,
         "result_match_count": 2, "wins": 1, "win_rate": 0.5,
         "weighted_result_matches": 0.75, "weighted_wins": 0.5,
         "weighted_win_rate": 2/3, "status": "AVAILABLE",
     })
     hero = player["hero_performance"]
-    assert hero["prior_match_count"] == 2
-    assert hero["decayed_prior_match_count"] == 0.625
+    assert hero["completed_match_count"] == 2
+    assert hero["weighted_completed_matches"] == 0.625
     assert hero["result_match_count"] == hero["wins"] == 1
     assert hero["win_rate"] == hero["weighted_win_rate"] == 1.0
 
@@ -101,7 +115,7 @@ def test_incomplete_target_keeps_unknown_ids_and_hero_history_unavailable(contex
     assert radiant["stability"]["status"] == "INCOMPLETE_TARGET_ROSTER"
     assert result["players"][0]["account_id"] is None
     assert result["players"][0]["performance"]["status"] == "UNKNOWN_ID"
-    assert result["players"][1]["hero_performance"]["prior_match_count"] is None
+    assert result["players"][1]["hero_performance"]["completed_match_count"] is None
     assert result["players"][1]["performance"]["status"] == "NO_KNOWN_RESULTS"
     assert result["players"][1]["performance"]["weighted_win_rate"] is None
 
@@ -131,7 +145,7 @@ def test_time_filter_runs_before_loading_contexts_and_leaves_no_observations(con
     assert result["coverage"]["excluded"]["within_buffer"] == 1
     assert result["coverage"]["excluded"]["target_match"] == 1
     player = result["players"][0]["performance"]
-    assert player["status"] == "NO_OBSERVED_HISTORY" and player["prior_match_count"] == 0
+    assert player["status"] == "NO_OBSERVED_HISTORY" and player["completed_match_count"] == 0
     assert player["win_rate"] is None
     assert result["teams"]["RADIANT"]["stability"]["overlap_count"] is None
 

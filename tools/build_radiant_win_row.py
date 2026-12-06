@@ -100,7 +100,8 @@ def build_radiant_win_row(
         game_time_seconds=snapshot.requested_game_time_seconds,
         requested_replay_tick=requested_replay_tick, view=view, phase=phase,
         provenance=deepcopy(features["provenance"]), context_provenance=features["context_provenance"],
-        half_life_days=features["half_life_days"], historical_metadata=deepcopy(features["metadata"]),
+        half_life_days=features["half_life_days"],
+        historical_metadata=deepcopy({group: features["metadata"][group] for group in TEAM_METRICS}),
         team_identity={side: features["team_features"][side]["team_id"] for side in sides},
         player_identity=[{name: p[name] for name in ("player_slot", "team", "team_id", "account_id", "hero_id")}
                          for p in players],

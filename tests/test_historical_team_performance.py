@@ -6,6 +6,7 @@ import pytest
 from app.analytics.historical_team_performance import (
     DEFAULT_BUFFER_SECONDS, HALF_LIFE_SECONDS, SOURCE,
     build_historical_opponent_strength, build_historical_team_performance,
+    confirmed_historical_results, prepare_historical_results,
 )
 
 
@@ -20,7 +21,12 @@ def match(mid, *, end=NOW-HALF_LIFE_SECONDS, duration=3600, radiant=10, dire=20,
 
 
 def evaluate(rows, target=None):
-    return build_historical_team_performance(TARGET if target is None else target, rows)
+    selected = prepare_historical_results(TARGET if target is None else target, rows)
+    return build_historical_team_performance(confirmed_historical_results(selected))
+
+
+def opponent_strength(rows):
+    return build_historical_opponent_strength(confirmed_historical_results(prepare_historical_results(TARGET, rows)))
 
 
 def test_wins_losses_side_orientation_and_45_day_decay_from_completion():
@@ -58,7 +64,7 @@ def test_future_simultaneous_overlapping_and_exact_end_boundary_are_excluded():
 
 
 def test_opponent_strength_uses_45_day_decay_and_four_simultaneous_iterations():
-    result = build_historical_opponent_strength(TARGET, [match(1)])
+    result = opponent_strength([match(1)])
     radiant, dire = result["teams"]["RADIANT"], result["teams"]["DIRE"]
     # W = 0.5, so the seed is 1/11 and x_next = (1 - x) / 22.
     expected = 1/23 + (-1/22)**4 * (1/11 - 1/23)
@@ -69,17 +75,17 @@ def test_opponent_strength_uses_45_day_decay_and_four_simultaneous_iterations():
 
 def test_opponent_strength_uses_only_available_outcomes_in_the_whole_graph():
     prior = [match(1, radiant=10, dire=30)]
-    base = build_historical_opponent_strength(TARGET, prior)
+    base = opponent_strength(prior)
     blocked = [
         match(2, radiant=30, dire=40, end=NOW-DEFAULT_BUFFER_SECONDS),
         match(3, radiant=30, dire=40, end=NOW+7200),
         dict(match(4, radiant=30, dire=40), duration_seconds=None),
         match(TARGET["match_id"], win=object()),
     ]
-    assert build_historical_opponent_strength(TARGET, prior + blocked)["teams"] == base["teams"]
+    assert opponent_strength(prior + blocked)["teams"] == base["teams"]
     assert base["teams"]["DIRE"]["status"] == "NO_OBSERVED_HISTORY"
     assert base["teams"]["DIRE"]["strength"] == 0.0
-    stronger_opponent = build_historical_opponent_strength(TARGET, prior + [match(5, radiant=30, dire=40)])
+    stronger_opponent = opponent_strength(prior + [match(5, radiant=30, dire=40)])
     assert stronger_opponent["teams"]["RADIANT"]["strength"] > base["teams"]["RADIANT"]["strength"]
 
 

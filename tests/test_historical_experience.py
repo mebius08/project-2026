@@ -16,11 +16,11 @@ TARGET = 1000
 
 @pytest.fixture
 def contexts(tmp_path):
-    def make(mid, time=NOW, *, teams=(10, 20), accounts=None, heroes=None, **extra):
+    def make(mid, time=NOW, *, teams=(10, 20), accounts=None, heroes=None, picks_bans=None, **extra):
         accounts = list(range(100, 110)) if accounts is None else accounts
         heroes = list(range(1, 11)) if heroes is None else heroes
         value = dict(match_id=mid, replay_sha256="a" * 64, start_time=time, league_id=1,
-            radiant_team_id=teams[0], dire_team_id=teams[1], patch=60, picks_bans=None,
+            radiant_team_id=teams[0], dire_team_id=teams[1], patch=60, picks_bans=picks_bans,
             players=[dict(player_slot=i, opendota_player_slot=i if i < 5 else i-5+128,
                           team="RADIANT" if i < 5 else "DIRE", account_id=accounts[i], hero_id=heroes[i])
                      for i in range(10)],

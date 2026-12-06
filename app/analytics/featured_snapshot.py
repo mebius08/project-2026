@@ -21,6 +21,8 @@ TEAM_METRICS = {
 }
 PLAYER_METRICS = ("prior_match_count", "decayed_prior_match_count", "prior_hero_match_count",
                   "decayed_prior_hero_match_count", "status", "hero_status")
+PLAYER_RESULT_METRICS = ("completed_match_count", "weighted_completed_matches", "result_match_count",
+                         "wins", "win_rate", "weighted_result_matches", "weighted_wins", "weighted_win_rate", "status")
 PROVENANCE = dict(experience="HISTORICAL_OBSERVED_EXPERIENCE",
                   performance="HISTORICAL_OPENDOTA_TEAM_PERFORMANCE")
 
@@ -129,18 +131,23 @@ def validate_historical_features(
     teams = feature_record["team_features"]
     _fields(teams, ("RADIANT", "DIRE"))
     for side, row in teams.items():
-        _fields(row, ("team_id", "experience", "performance"))
+        _fields(row, ("team_id", *TEAM_METRICS, "opponent_strength", "draft", "roster"))
         _team(side, row["team_id"], context, teams)
         for group, fields in TEAM_METRICS.items():
             _fields(row[group], fields)
             _metrics(row[group], fields)
+        _fields(row["opponent_strength"], ("strength", "status"))
+        if row["draft"] is not None:
+            _fields(row["draft"], ("heroes", "allied_pairs", "matchups", "team_hero_familiarity"))
+        _fields(row["roster"], ("known_player_count", "five_together", "pairs", "pair_aggregates", "stability"))
     players = feature_record["player_features"]
     if not isinstance(players, list) or len(players) != 10:
         raise ValueError("Expected ten player feature rows.")
     context_players = {p["player_slot"]: p for p in context["players"]}
     indexed = {}
     for player in players:
-        _fields(player, ("player_slot", "team", "team_id", "account_id", "hero_id", *PLAYER_METRICS))
+        _fields(player, ("player_slot", "team", "team_id", "account_id", "hero_id", *PLAYER_METRICS,
+                         "performance", "hero_performance"))
         slot = player["player_slot"]
         _id(slot, "player_slot", nullable=False, minimum=0)
         if slot not in range(10) or slot in indexed:
@@ -152,10 +159,15 @@ def validate_historical_features(
             _id(player[field], field)
         _team(side, player["team_id"], context, teams)
         _metrics(player, PLAYER_METRICS)
+        for group in ("performance", "hero_performance"):
+            _fields(player[group], PLAYER_RESULT_METRICS)
+            _metrics(player[group], PLAYER_RESULT_METRICS)
         _actor(player, context, context_players)
         indexed[slot] = player
-    _fields(feature_record["metadata"], ("experience", "performance"))
+    _fields(feature_record["metadata"], ("experience", "performance", "draft", "player_roster"))
     _fields(feature_record["metadata"]["experience"], ("coverage", "status"))
+    _fields(feature_record["metadata"]["draft"], ("status", "coverage"))
+    _fields(feature_record["metadata"]["player_roster"], ("eligible_completed_matches", "coverage"))
     performance = feature_record["metadata"]["performance"]
     _fields(performance, ("source", "completion_time_basis", "decay_reference", "coverage",
                           "catalog_coverage", "buffer_coverage", "temporal_policy"))

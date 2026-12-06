@@ -1,26 +1,17 @@
 """Observed player results and lineups from replay-validated OpenDota contexts."""
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
 from itertools import combinations
 import math
-from pathlib import Path
 
 from app.analytics.historical_experience import (
     HALF_LIFE_DAYS,
-    _check_identities,
     _counts,
     _record_player_weight,
-)
-from app.analytics.historical_match_context import (
-    DEFAULT_CACHE_DIR,
-    load_historical_match_context,
 )
 from app.analytics.historical_team_performance import (
     DEFAULT_BUFFER_SECONDS,
     SOURCE,
-    _check_catalog_context,
-    _historical_results,
 )
 
 
@@ -39,7 +30,7 @@ def _performance(key, start, played, decided, won):
         else:
             status = "AVAILABLE"
     return dict(
-        prior_match_count=count, decayed_prior_match_count=weight,
+        completed_match_count=count, weighted_completed_matches=weight,
         result_match_count=results, wins=wins, win_rate=wins / results if results else None,
         weighted_result_matches=result_weight, weighted_wins=weighted_wins,
         weighted_win_rate=weighted_wins / result_weight if result_weight else None,
@@ -107,12 +98,7 @@ def _roster_features(start, lineup, team_id, five_weights, pair_weights, previou
     )
 
 
-def build_historical_player_roster_features(
-    match_id: int | str,
-    history: Iterable[Mapping],
-    *,
-    cache_dir: str | Path = DEFAULT_CACHE_DIR,
-) -> dict:
+def build_historical_player_roster_features(prepared) -> dict:
     """Use catalog rows and local match contexts to describe a retrospective lineup.
 
     Completed observations clear the shared 24-hour buffer. Counts include
@@ -120,21 +106,15 @@ def build_historical_player_roster_features(
     Stability uses the latest eligible cached observation by match start.
     Completeness and pre-match or LIVE availability are not established.
     """
-    context = load_historical_match_context(match_id, cache_dir=cache_dir)
-    _check_identities(context)
-    target, history_rows, coverage = _historical_results(context, history, include_unresolved=True)
+    target, history_rows, coverage = prepared
     start = target["start_time"]
     played, decided, won = ((defaultdict(list), defaultdict(list)) for _ in range(3))
     five_weights, pair_weights, prior_lineups = (defaultdict(list) for _ in range(3))
     cached = Counter(used=0, missing=0, unresolved_outcome=0, incomplete_rosters=0)
-    for row, weight in history_rows:
-        try:
-            previous = load_historical_match_context(row["match_id"], cache_dir=cache_dir)
-        except FileNotFoundError:
+    for row, weight, previous in history_rows:
+        if previous is None:
             cached["missing"] += 1
             continue
-        _check_catalog_context(row, previous)
-        _check_identities(previous)
         cached["used"] += 1
         outcome = row["radiant_win"]
         cached["unresolved_outcome"] += outcome is None
@@ -157,7 +137,7 @@ def build_historical_player_roster_features(
             prior_lineups[team_id].append((row["start_time"], row["match_id"], accounts))
 
     players = []
-    for player in context["players"]:
+    for player in target["players"]:
         account, hero = player["account_id"], player["hero_id"]
         hero_key = (account, hero) if account is not None and hero is not None else None
         players.append(dict(
@@ -168,11 +148,11 @@ def build_historical_player_roster_features(
     teams = {}
     for side in SIDES:
         team_id = target[f"{side.lower()}_team_id"]
-        teams[side] = _roster_features(start, _lineup(context, side), team_id, five_weights,
+        teams[side] = _roster_features(start, _lineup(target, side), team_id, five_weights,
                                        pair_weights, prior_lineups.get(team_id, ()))
     return dict(
-        match_id=target["match_id"], start_time=start, replay_sha256=context["replay_sha256"],
-        context_provenance=context["provenance"], source=SOURCE, half_life_days=HALF_LIFE_DAYS,
+        match_id=target["match_id"], start_time=start, replay_sha256=target["replay_sha256"],
+        context_provenance=target["provenance"], source=SOURCE, half_life_days=HALF_LIFE_DAYS,
         result_buffer_seconds=DEFAULT_BUFFER_SECONDS, decay_reference="CATALOG_COMPLETION_TIME",
         coverage=dict(coverage, contexts=dict(cached)), players=players, teams=teams,
     )

@@ -54,6 +54,7 @@ def test_confirmed_boolean_y_and_explicit_X_allowlist_without_label_or_ids(data,
         "radiant_win", "winner", "y", "final_kda", "final_net_worth", "match_id", "replay_sha256",
         "account_id", "team_id", "hero_id", "player_slot", "start_time", "provenance", "coverage",
         "game_time_seconds", "replay_tick", "requested_replay_tick", "status", "hero_status",
+        "opponent_strength", "draft", "roster", "hero_performance", "weighted_win_rate", "completed_match_count",
     }
     assert len(built["X"]["historical"]["players"]) == 10
     assert built["metadata"]["player_identity"][0]["account_id"] == 2**53+1

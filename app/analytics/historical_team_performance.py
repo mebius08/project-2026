@@ -7,7 +7,7 @@ from the estimated completion, unlike the start-based experience counts.
 """
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 import math
 
 from app.analytics.historical_experience import HALF_LIFE_DAYS, HALF_LIFE_SECONDS
@@ -57,10 +57,6 @@ def _features(target, contributions, coverage):
                 completion_time_basis="start_time + duration_seconds", coverage=coverage, teams=teams)
 
 
-def _outside_result_buffer(end, cutoff, buffer_seconds):
-    return end + buffer_seconds < cutoff
-
-
 def _check_catalog_context(row, context):
     match_id = row["match_id"]
     if context["match_id"] != match_id:
@@ -71,20 +67,15 @@ def _check_catalog_context(row, context):
             raise ValueError(f"OpenDota context {field} mismatch: {match_id}")
 
 
-def _historical_results(
-    target, history, *, buffer_seconds=DEFAULT_BUFFER_SECONDS, include_unresolved=False,
-):
-    """Validate catalog identity and time before admitting a historical map.
-
-    Participation and lineup callers can include maps with an unresolved result.
-    """
-    if type(buffer_seconds) is not int or buffer_seconds <= 0:
-        raise ValueError("Time buffer must be positive seconds")
+def prepare_historical_results(target, history, contexts=None):
+    """Apply the completion cutoff and link already validated contexts once."""
     if not isinstance(target, Mapping):
         raise ValueError("Target must be match metadata.")
     current = {field: _positive(target.get(field), field) for field in (
         "match_id", "start_time", "radiant_team_id", "dire_team_id",
     )}
+    current.update({field: target[field] for field in ("players", "picks_bans", "provenance", "replay_sha256")
+                    if field in target})
     if current["match_id"] is None:
         raise ValueError("A confirmed target match_id is required.")
     if current["radiant_team_id"] is not None and current["radiant_team_id"] == current["dire_team_id"]:
@@ -111,24 +102,19 @@ def _historical_results(
         if mid == current["match_id"]:
             excluded["target_match"] += 1
             continue  # Never inspect the target's outcome, even in the history iterable.
-        selected = {"match_id": mid, **{field: row.get(field) for field in FIELDS}}
         if mid in unique:
-            if any(type(unique[mid][field]) is not type(selected[field])
-                   or unique[mid][field] != selected[field] for field in FIELDS):
+            previous = unique[mid]
+            if any(type(previous.get(field)) is not type(row.get(field))
+                   or previous.get(field) != row.get(field) for field in FIELDS):
                 raise ValueError(f"Conflicting historical match_id: {mid}.")
             duplicates += 1
         else:
-            unique[mid] = selected
+            unique[mid] = row
     relevant = 0
     target_ids = (current["radiant_team_id"], current["dire_team_id"])
     for mid, row in sorted(unique.items()):
-        if row["source"] is None:
-            excluded["unknown_source"] += 1
-            continue
-        if row["source"] != SOURCE:
-            raise ValueError(f"Unsupported historical source for match {mid}.")
-        start = _positive(row["start_time"], "start_time")
-        duration = _positive(row["duration_seconds"], "duration_seconds")
+        start = _positive(row.get("start_time"), "start_time")
+        duration = _positive(row.get("duration_seconds"), "duration_seconds")
         if start is None:
             excluded["unknown_start_time"] += 1
             continue
@@ -142,24 +128,29 @@ def _historical_results(
         if end >= current["start_time"]:
             excluded["not_completed_before_target"] += 1
             continue
-        if not _outside_result_buffer(end, current["start_time"], buffer_seconds):
+        if end + DEFAULT_BUFFER_SECONDS >= current["start_time"]:
             excluded["within_buffer"] += 1
             continue
-        radiant, dire = (_positive(row[f"{side}_team_id"], f"{side}_team_id")
+        if row.get("source") is None:
+            excluded["unknown_source"] += 1
+            continue
+        if row["source"] != SOURCE:
+            raise ValueError(f"Unsupported historical source for match {mid}.")
+        radiant, dire = (_positive(row.get(f"{side}_team_id"), f"{side}_team_id")
                          for side in ("radiant", "dire"))
         if radiant is None or dire is None:
             excluded["unknown_team_id"] += 1
             continue
         if radiant == dire:
             raise ValueError(f"Identical opposing team IDs in match {mid}.")
-        won = row["radiant_win"]
-        if won is None and not include_unresolved:
-            excluded["unknown_result"] += 1
-            continue
+        won = row.get("radiant_win")
         if won is not None and type(won) is not bool:
             raise ValueError(f"radiant_win must be boolean or NULL in match {mid}.")
+        context = contexts.get(mid) if contexts is not None else None
+        if context is not None:
+            _check_catalog_context(row, context)
         weight = math.exp2(-(current["start_time"] - end) / HALF_LIFE_SECONDS)
-        results.append((row, weight))
+        results.append((row if "radiant_win" in row else dict(row, radiant_win=None), weight, context))
         relevant += radiant in target_ids or dire in target_ids
     coverage.update(input_rows=input_rows, unique_history_matches=len(unique), duplicate_rows=duplicates,
                     eligible_completed_matches=len(results), eligible_relevant_matches=relevant,
@@ -167,20 +158,28 @@ def _historical_results(
     return current, results, coverage
 
 
-def build_historical_team_performance(
-    target: Mapping, history: Iterable[Mapping], *, buffer_seconds: int = DEFAULT_BUFFER_SECONDS,
-) -> dict:
-    """Summarize catalog results for both target teams, without I/O.
-
-    The availability buffer applies here even to unfiltered history. The
-    existing exporter can supply its explicitly configured positive buffer.
-    """
-    current, results, coverage = _historical_results(
-        target, history, buffer_seconds=buffer_seconds,
+def confirmed_historical_results(prepared):
+    """Exclude unresolved outcomes while retaining the shared cutoff and weights."""
+    current, results, coverage = prepared
+    confirmed = [entry for entry in results if entry[0]["radiant_win"] is not None]
+    unresolved = len(results) - len(confirmed)
+    if not unresolved:
+        return prepared
+    target_ids = (current["radiant_team_id"], current["dire_team_id"])
+    return current, confirmed, dict(
+        coverage, eligible_completed_matches=len(confirmed),
+        eligible_relevant_matches=sum(r["radiant_team_id"] in target_ids or r["dire_team_id"] in target_ids
+                                      for r, _, _ in confirmed),
+        excluded=coverage["excluded"] | {"unknown_result": unresolved},
     )
+
+
+def build_historical_team_performance(confirmed) -> dict:
+    """Summarize prepared, confirmed catalog results for both target teams."""
+    current, results, coverage = confirmed
     target_ids = (current["radiant_team_id"], current["dire_team_id"])
     contributions = defaultdict(list)
-    for row, weight in results:
+    for row, weight, _ in results:
         won = row["radiant_win"]
         for team_id, winner in ((row["radiant_team_id"], won), (row["dire_team_id"], not won)):
             if team_id in target_ids:
@@ -227,15 +226,15 @@ def _iterate_strengths(
     return strengths
 
 
-def build_historical_opponent_strength(target: Mapping, history: Iterable[Mapping]) -> dict:
+def build_historical_opponent_strength(confirmed) -> dict:
     """Compute four rounds of opponent adjustment on the available OpenDota sample.
 
     The availability buffer follows estimated completion and does not prove
     when a past result was published.
     """
-    current, results, coverage = _historical_results(target, history)
+    current, results, coverage = confirmed
     graph = defaultdict(list)
-    for row, weight in results:
+    for row, weight, _ in results:
         radiant, dire, won = row["radiant_team_id"], row["dire_team_id"], row["radiant_win"]
         graph[radiant].append((dire, won, weight))
         graph[dire].append((radiant, not won, weight))

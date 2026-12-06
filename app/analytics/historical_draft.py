@@ -1,13 +1,13 @@
 """Historical draft associations from validated OpenDota contexts and catalog results."""
 
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import combinations, product
 
 from app.analytics.historical_match_context import PROVENANCE
 from app.analytics.historical_team_performance import (
-    DEFAULT_BUFFER_SECONDS, HALF_LIFE_DAYS, _check_catalog_context, _historical_results,
+    DEFAULT_BUFFER_SECONDS, HALF_LIFE_DAYS,
 )
 
 
@@ -83,29 +83,24 @@ def _context_picks(context):
     return picks
 
 
-def build_historical_draft_statistics(
-    target_context: Mapping, history: Iterable[Mapping], contexts_by_match_id: Mapping[int, Mapping],
-) -> dict:
+def build_historical_draft_statistics(confirmed) -> dict:
     """Summarize past results for the target draft as of its match start.
 
-    Contexts use the output of load_historical_match_context. Catalog rows use
-    opendota_pro_matches fields. Both matchup directions describe historical
+    Results and context links come from the shared catalog preparation.
+    Both matchup directions describe historical
     associations, without identifying a causal counterpick effect.
     Completion is estimated from catalog timestamps and duration. The
     24-hour buffer does not establish when a result was published.
     """
-    target_picks = _context_picks(target_context)
-    target, results, coverage = _historical_results(target_context, history)
+    target, results, coverage = confirmed
+    target_picks = _context_picks(target)
     statistics = _DraftHistory()
     draft_counts = Counter(used=0, missing_context=0, incomplete_draft=0)
-    for row, weight in results:
-        match_id = row["match_id"]
-        context = contexts_by_match_id.get(match_id)
+    for row, weight, context in results:
         if context is None:
             draft_counts["missing_context"] += 1
             continue
         picks = _context_picks(context)
-        _check_catalog_context(row, context)
         if picks is None:
             draft_counts["incomplete_draft"] += 1
             continue

@@ -2,6 +2,7 @@ import pytest
 
 from app.analytics.historical_draft import build_historical_draft_statistics
 from app.analytics.historical_match_context import PROVENANCE
+from app.analytics.historical_team_performance import confirmed_historical_results, prepare_historical_results
 from tests.test_historical_team_performance import (
     DEFAULT_BUFFER_SECONDS, HALF_LIFE_SECONDS, NOW, TARGET, match,
 )
@@ -23,6 +24,10 @@ def context(row, radiant=RADIANT, dire=DIRE, *, bans=()):
     }
 
 
+def draft_statistics(target, rows, contexts):
+    return build_historical_draft_statistics(confirmed_historical_results(prepare_historical_results(target, rows, contexts)))
+
+
 def test_weighted_hero_pair_and_matchup_rates_preserve_side_direction_and_coverage():
     swapped = match(1, radiant=20, dire=10, win=False)
     normal = match(2, end=NOW-2*HALF_LIFE_SECONDS, win=False)
@@ -33,8 +38,8 @@ def test_weighted_hero_pair_and_matchup_rates_preserve_side_direction_and_covera
             {"team": "DIRE", "hero_id": 5, "is_pick": False, "order": None},
         )),
     }
-    stats = build_historical_draft_statistics(context(TARGET), [swapped, normal], contexts)
-    assert stats == build_historical_draft_statistics(context(TARGET), [normal, swapped], contexts)
+    stats = draft_statistics(context(TARGET), [swapped, normal], contexts)
+    assert stats == draft_statistics(context(TARGET), [normal, swapped], contexts)
     radiant, dire = stats["teams"]["RADIANT"], stats["teams"]["DIRE"]
     assert radiant["heroes"]["mean_win_rate"] == pytest.approx(19/30)
     assert radiant["heroes"]["unknown_count"] == 1
@@ -67,7 +72,7 @@ def test_draft_history_does_not_read_current_future_or_buffered_contexts():
     contexts = {row["match_id"]: object() for row in rows[:5]}
     contexts[6] = context(rows[-1], radiant=RADIANT[:-1])
     target = dict(context(TARGET), radiant_win=object())
-    stats = build_historical_draft_statistics(target, rows, contexts)
+    stats = draft_statistics(target, rows, contexts)
     assert stats["status"] == "NO_OBSERVED_HISTORY"
     assert stats["teams"]["RADIANT"]["matchups"] == dict(
         mean_win_rate=0.5, min_win_rate=None, max_win_rate=None,
@@ -81,11 +86,11 @@ def test_conflicting_context_identity_is_rejected(field):
     row = match(1)
     prior = dict(context(row), **{field: 888})
     with pytest.raises(ValueError, match=field):
-        build_historical_draft_statistics(context(TARGET), [row], {1: prior})
+        draft_statistics(context(TARGET), [row], {1: prior})
 
 
 def test_incomplete_target_draft_is_unavailable():
     incomplete = context(TARGET, dire=DIRE[:-1])
-    stats = build_historical_draft_statistics(incomplete, [], {})
+    stats = draft_statistics(incomplete, [], {})
     assert stats["status"] == "INCOMPLETE_TARGET_DRAFT"
     assert stats["teams"] is None

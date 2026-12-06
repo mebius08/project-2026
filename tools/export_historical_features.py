@@ -1,4 +1,4 @@
-"""Export match-level historical experience and team performance. Default: dry-run."""
+"""Export match-level experience, results, draft and roster history. Default: dry-run."""
 
 import argparse
 from collections import Counter
@@ -12,11 +12,14 @@ import psycopg
 from psycopg.rows import dict_row
 
 from app.analytics.featured_snapshot import PLAYER_METRICS, TEAM_METRICS
+from app.analytics.historical_draft import build_historical_draft_statistics
 from app.analytics.historical_experience import build_historical_experience
 from app.analytics.historical_match_context import DEFAULT_CACHE_DIR, _match_id, load_historical_match_context
+from app.analytics.historical_player_roster import build_historical_player_roster_features
 from app.analytics.historical_team_performance import (
-    DEFAULT_BUFFER_SECONDS, FIELDS, SOURCE, _outside_result_buffer, _positive,
-    build_historical_team_performance,
+    DEFAULT_BUFFER_SECONDS, FIELDS, SOURCE, _positive,
+    build_historical_opponent_strength, build_historical_team_performance,
+    confirmed_historical_results, prepare_historical_results,
 )
 from app.storage.postgres import postgres_connection_options_from_env
 
@@ -140,33 +143,24 @@ def catalog_coverage(rows):
     return unique, summary
 
 
-def buffered_history(target, rows):
-    # Keep the exported timing diagnostics separate from model coverage. The
-    # calculation also enforces the same buffer at its own boundary.
-    counts = Counter(target_match=0, unknown_timing=0, estimated_end_not_before_target=0, within_buffer=0)
-    cutoff = target["start_time"]
-    if cutoff is None:
-        return [], dict(evaluated=False, time_eligible_records=None, excluded=dict.fromkeys(counts))
-    selected = []
-    for row in rows:
-        if row["match_id"] == target["match_id"]:
-            counts["target_match"] += 1
-            continue
-        start, duration = row["start_time"], row["duration_seconds"]
-        if start is None or duration is None or start <= 0 or duration <= 0:
-            counts["unknown_timing"] += 1
-        elif start + duration >= cutoff:
-            counts["estimated_end_not_before_target"] += 1
-        elif not _outside_result_buffer(start + duration, cutoff, DEFAULT_BUFFER_SECONDS):
-            counts["within_buffer"] += 1
-        else:
-            selected.append(row)
-    return selected, dict(evaluated=True, time_eligible_records=len(selected), excluded=dict(counts))
+def result_coverage(coverage):
+    """Report time exclusions separately from coverage of the time-eligible sample."""
+    groups = dict(target_match=("target_match",), unknown_timing=("unknown_start_time", "unknown_duration"),
+                  estimated_end_not_before_target=("not_started_before_target", "not_completed_before_target"),
+                  within_buffer=("within_buffer",))
+    evaluated = coverage["history_evaluated"]
+    excluded = coverage["excluded"]
+    timing = {reason: sum(excluded[key] for key in keys) if evaluated else None for reason, keys in groups.items()}
+    eligible = None
+    if evaluated:
+        eligible = coverage["unique_history_matches"] - sum(v for k, v in timing.items() if k != "target_match")
+        coverage = dict(coverage, input_rows=eligible, unique_history_matches=eligible,
+                        excluded=excluded | {key: 0 for keys in groups.values() for key in keys})
+    return coverage, dict(evaluated=evaluated, time_eligible_records=eligible, excluded=timing)
 
 
 def build_records(contexts, target_ids, catalog_rows):
     catalog, summary = catalog_coverage(catalog_rows)
-    history = [catalog[mid] for mid in sorted(catalog)]
     known_times = sum(row["start_time"] is not None for row in contexts.values())
     records = []
     for mid in target_ids:
@@ -177,8 +171,13 @@ def build_records(contexts, target_ids, catalog_rows):
                 if target[field] is not None and stored[field] not in (None, 0) and target[field] != stored[field]:
                     raise ValueError(f"Catalog/context {field} mismatch: {mid}")
         experience = build_historical_experience(mid, contexts, contexts=contexts)
-        selected, filtering = buffered_history(target, history)
-        performance = build_historical_team_performance(target, selected)
+        prepared = prepare_historical_results(target, catalog.values(), contexts)
+        confirmed = confirmed_historical_results(prepared)
+        performance = build_historical_team_performance(confirmed)
+        performance["coverage"], filtering = result_coverage(performance["coverage"])
+        strength = build_historical_opponent_strength(confirmed)
+        draft = build_historical_draft_statistics(confirmed)
+        roster = build_historical_player_roster_features(prepared)
 
         coverage = experience["coverage"]
         coverage.pop("prior_match_ids")
@@ -187,20 +186,31 @@ def build_records(contexts, target_ids, catalog_rows):
         teams = {
             side: dict(team_id=target[f"{side.lower()}_team_id"],
                        experience={k: experience["teams"][side][k] for k in TEAM_METRICS["experience"]},
-                       performance={k: performance["teams"][side][k] for k in TEAM_METRICS["performance"]})
+                       performance={k: performance["teams"][side][k] for k in TEAM_METRICS["performance"]},
+                       opponent_strength={k: strength["teams"][side][k] for k in ("strength", "status")},
+                       draft=None if draft["teams"] is None else draft["teams"][side],
+                       roster={k: v for k, v in roster["teams"][side].items() if k != "team_id"})
             for side in ("RADIANT", "DIRE")
         }
+        players = []
+        for observed, results in zip(experience["players"], roster["players"], strict=True):
+            player = {k: observed[k] for k in PLAYER_FIELDS}
+            player["team_id"] = teams[player["team"]]["team_id"]
+            players.append(dict(player, performance=results["performance"],
+                                hero_performance=results["hero_performance"]))
         records.append(dict(
             match_id=mid, start_time=target["start_time"], replay_sha256=target["replay_sha256"],
             half_life_days=experience["half_life_days"], context_provenance=target["provenance"],
             provenance=dict(experience=experience["provenance"], performance=performance["provenance"]),
             team_features=teams,
-            player_features=[dict({k: p[k] for k in PLAYER_FIELDS}, team_id=teams[p["team"]]["team_id"])
-                             for p in experience["players"]],
+            player_features=players,
             metadata=dict(
                 experience=dict(status=experience["status"], coverage=coverage),
                 performance=dict({k: performance[k] for k in PERFORMANCE_METADATA},
                                  catalog_coverage=summary, buffer_coverage=filtering, temporal_policy=TEMPORAL_POLICY.copy()),
+                draft=dict(status=draft["status"], coverage=draft["coverage"]["drafts"]),
+                player_roster=dict(eligible_completed_matches=roster["coverage"]["eligible_completed_matches"],
+                                   coverage=roster["coverage"]["contexts"]),
             ),
         ))
     return records, summary
@@ -215,6 +225,8 @@ def output_path(path, cache_dir, checkpoint):
         "historical-experience.jsonl", "historical-team-performance.jsonl",
     ):
         raise ValueError("--out cannot overwrite the checkpoint or a previous intermediate export")
+    if destination.exists():
+        raise ValueError("--out must name a new file to preserve existing exports")
     return destination
 
 
@@ -231,7 +243,7 @@ def write_jsonl(path, records):
                                         ensure_ascii=False, allow_nan=False) + "\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        os.link(temporary, path)  # Publish atomically without replacing a concurrently created export.
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -243,7 +255,7 @@ def main(argv=None):
     parser.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
     parser.add_argument("--match-id", type=_match_id, action="append", help="Restrict targets; repeatable")
     parser.add_argument("--limit", type=int, help="Maximum targets, earliest known start_time first")
-    parser.add_argument("--out", type=Path, help="Write the final JSONL; omitted for dry-run")
+    parser.add_argument("--out", type=Path, help="Write the final JSONL to a new file; omitted for dry-run")
     args = parser.parse_args(argv)
     try:
         if args.limit is not None and args.limit <= 0:

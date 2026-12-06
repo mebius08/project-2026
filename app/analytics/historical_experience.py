@@ -21,15 +21,6 @@ HALF_LIFE_DAYS = 45
 HALF_LIFE_SECONDS = HALF_LIFE_DAYS * 86400
 
 
-def _check_identities(context):
-    accounts = [p["account_id"] for p in context["players"] if p["account_id"] is not None]
-    if len(accounts) != len(set(accounts)):
-        raise ValueError(f"Duplicate account_id in match {context['match_id']}.")
-    radiant, dire = context["radiant_team_id"], context["dire_team_id"]
-    if radiant is not None and radiant == dire:
-        raise ValueError(f"Identical opposing team IDs in match {context['match_id']}.")
-
-
 def _counts(weights, key, start_time):
     if start_time is None:
         return None, None, "UNKNOWN_TARGET_START_TIME"
@@ -72,7 +63,6 @@ def build_historical_experience(
         return context
 
     target = context_for(_match_id(match_id))
-    _check_identities(target)
     mid, start = target["match_id"], target["start_time"]
     supplied = [_match_id(value) for value in history_match_ids]
     unique = set(supplied)
@@ -95,7 +85,6 @@ def build_historical_experience(
             elif time > start:
                 excluded["future_start_time"] += 1
             else:
-                _check_identities(previous)
                 prior.append(previous)
     prior.sort(key=lambda row: (row["start_time"], row["match_id"]))
     team_weights, player_weights, hero_weights = (defaultdict(list) for _ in range(3))
